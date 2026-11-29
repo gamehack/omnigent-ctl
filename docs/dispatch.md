@@ -82,3 +82,19 @@ No production write command is enabled. Live response availability, native
 pending-item mapping, correlated SSE terminal evidence, full result text
 delivery under explicit authorization, cross-node coordination, and atomic
 turn reservations still require verification or implementation.
+
+## Single-controller deployment and session serialization
+
+The production topology is one logical control node with distributed execution
+hosts. Do not deploy independent dispatcher journals to each executor. All
+controller processes for one server must share the same durable SQLite journal
+(on a local filesystem with SQLite locking support). Keep the journal outside
+release directories and include it in the controller migration/backup plan.
+The session reservation table prevents different operation IDs from sending
+overlapping turns to the same session through that journal. It persists across
+restart and is not an expiring lease. Release requires a trusted reconciler
+with matching accepted input ID, session ID and verified terminal response.
+Blocked or ambiguous writes retain reservations for evidence-based recovery.
+This is cooperative controller-side serialization, not an Omnigent server-side
+lock: external clients may still steer a session. The production CLI write gate
+remains disabled until real routing, cost and ownership checks are verified.
