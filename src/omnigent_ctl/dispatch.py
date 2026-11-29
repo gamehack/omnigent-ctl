@@ -69,6 +69,49 @@ class Journal:
                 operation_id TEXT PRIMARY KEY, stage TEXT NOT NULL,
                 session_id TEXT, item_id TEXT
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS dispatch_session_reservations (
+                session_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL UNIQUE
+            )""")
+
+    def reserve_session(self, receipt: Receipt) -> None:
+        """Serialize turns for a session across controllers sharing this DB.
+
+        Keep the reservation across ambiguous outcomes and process restarts.
+        No time-based lease expiration may authorize a second send.
+        """
+        if receipt.stage != "created" or not safe_id(receipt.session_id):
+            raise DispatchError("session reservation requires a created operation")
+        with self.db:
+            cursor = self.db.execute(
+                "INSERT OR IGNORE INTO dispatch_session_reservations "
+                "(session_id, operation_id) VALUES (?, ?)",
+                (receipt.session_id, receipt.operation_id),
+            )
+            if cursor.rowcount != 1:
+                raise DispatchError("session already reserved; reconcile without sending")
+
+    def release_terminal(self, receipt: Receipt, evidence: dict[str, Any]) -> None:
+        """Trusted reconciliation caller only; not a user-supplied CLI flag.
+
+        Require a terminal result for this exact acknowledged input. Unknown
+        writes remain locked for manual, evidence-based reconciliation.
+        """
+        if (receipt.stage != "accepted" or not receipt.item_id
+                or evidence.get("completion_verified") is not True
+                or evidence.get("status") not in ("completed", "failed", "cancelled", "incomplete")
+                or evidence.get("session_id") != receipt.session_id
+                or evidence.get("item_id") != receipt.item_id
+                or not isinstance(evidence.get("response_id"), str)
+                or self.get(receipt.operation_id) != receipt):
+            raise DispatchError("terminal evidence does not match reserved operation")
+        with self.db:
+            cursor = self.db.execute(
+                "DELETE FROM dispatch_session_reservations "
+                "WHERE session_id=? AND operation_id=?",
+                (receipt.session_id, receipt.operation_id),
+            )
+            if cursor.rowcount != 1:
+                raise DispatchError("session reservation not found")
 
     def get(self, operation_id: str) -> Receipt | None:
         row = self.db.execute(
@@ -210,6 +253,7 @@ class Engine:
 
         receipt = self.journal.advance(receipt, "created", session_id=sid)
         try:
+            self.journal.reserve_session(receipt)
             await self._wait_ready(target, sid)
             async with asyncio.timeout(self.timeout):
                 await self._preflight(target, "send")
