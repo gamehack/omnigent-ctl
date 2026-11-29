@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omnigent-ctl"
+version = "0.1.0"
+description = "Read-only controls for Omnigent 0.23.0"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "omnigent==0.23.0",
+    "omnigent-client==0.23.0",
+]
+
+[project.scripts]
+omnigent-ctl = "omnigent_ctl.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
