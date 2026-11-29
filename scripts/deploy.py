@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install and switch a GitHub-verified read-only release on one POSIX host."""
+"""Install and switch a GitHub-verified Omnigent control release on one POSIX host."""
 
 from __future__ import annotations
 
@@ -148,8 +148,9 @@ def install(root, sha, uv):
         cli = release / "venv" / ENTRY
         (release / ENTRY).symlink_to(cli)
         version = run([str(cli), "--version"], purpose="candidate version check failed")
-        for command in ("hosts", "agents", "sessions", "session", "plan"):
+        for command in ("hosts", "agents", "sessions", "session", "plan", "dispatch", "result", "cancel", "journal"):
             run([str(cli), command, "--help"], purpose="candidate help check failed")
+        run([str(cli), "journal", "init"], purpose="persistent journal verification failed")
         (release / "release.txt").write_text(f"{sha}\n{version}\n")
         return release
     except BaseException:

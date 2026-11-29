@@ -6,6 +6,8 @@ import json
 import sqlite3
 import unittest
 import warnings
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import httpx
@@ -23,9 +25,10 @@ from omnigent_client._sessions import Session
 from omnigent_client._types import PaginatedList, Response
 
 from omnigent_ctl import cli
-from omnigent_ctl.dispatch import DispatchError, Engine, Journal, Target
+from omnigent_ctl.dispatch import DispatchError, Engine, SessionTransport, Target
+from omnigent_ctl.journal import Journal
 from omnigent_ctl.reconcile import reconcile
-from omnigent_ctl.write_transport import open_offline_transport
+from omnigent_ctl.write_transport import open_client
 
 SERVER = "https://example.invalid"
 HOST = "00000000000000000000000000000001"
@@ -36,8 +39,9 @@ OUTPUT = "00000000000000000000000000000005"
 OP = "00000000000000000000000000000006"
 RID = "turn_fixture"
 PENDING = "pending_00000000000000000000000000000007"
-TARGET = Target(OP, HOST, AGENT, "codex", "fixture-model", "/workspace/fixture")
+TARGET = Target(OP, HOST, AGENT, "/workspace/fixture")
 FIXTURE_TEXT = "synthetic private conversation text"
+ANSWER = "fixture answer"
 RUNNER = "runner_token_fixture_only"
 PATH = f"/v1/sessions/{SID}"
 
@@ -54,7 +58,7 @@ def item(item_id, role, response_id=RID):
     return {
         "id": item_id, "type": "message", "role": role, "response_id": response_id,
         "status": "completed", "created_at": 1,
-        "content": [{"type": "input_text" if role == "user" else "output_text", "text": FIXTURE_TEXT}],
+        "content": [{"type": "input_text" if role == "user" else "output_text", "text": FIXTURE_TEXT if role == "user" else ANSWER}],
     }
 
 
@@ -70,6 +74,7 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
         self.response_session = SID
         self.response_id = RID
         self.response_state = "completed"
+        self.response_available = True
         self.enterContext(warnings.catch_warnings())
         warnings.filterwarnings(
             "ignore", message=r"ResponsesNamespace\.get\(\) is deprecated;.*", category=DeprecationWarning
@@ -135,6 +140,8 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(cursor == ITEM)
             return httpx.Response(200, json=history(item(OUTPUT, "assistant")))
         if path == f"/v1/responses/{RID}":
+            if not self.response_available:
+                return httpx.Response(404, json={"detail": "Not Found"})
             return httpx.Response(200, json=ResponseObject(
                 id=self.response_id, status=self.response_state, model="fixture-model",
                 created_at=1, conversation=None if self.response_session is None else {"id": self.response_session},
@@ -157,15 +164,10 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
         ).model_dump(mode="json", exclude_none=True)
 
     async def transport(self):
-        adapter = await open_offline_transport(SERVER, httpx.MockTransport(self.handler))
-        self.addAsyncCleanup(adapter.client.close)
-        return adapter
-
-    async def test_network_transport_is_rejected_before_sdk_constructor(self):
-        with patch("omnigent_client.OmnigentClient") as constructor:
-            with self.assertRaisesRegex(DispatchError, "network writes"):
-                await open_offline_transport(SERVER)
-            constructor.assert_not_called()
+        client, gate = open_client(SERVER, "synthetic-fixture", 8, transport=httpx.MockTransport(self.handler))
+        self.addAsyncCleanup(client.close)
+        self.assertTrue((await client.info())["server_version"] == "0.23.0")
+        return SessionTransport(client, SERVER, gate)
 
     async def test_create_event_models_and_bound_runner_state(self):
         adapter = await self.transport()
@@ -248,16 +250,11 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
         adapter = await self.transport()
         self.pending_only = True
         with sqlite3.connect(":memory:") as db:
-            journal = Journal(db)
-
-            async def fixture_policy(target, phase):
-                return target == TARGET and phase in {"create", "send"}
-
-            engine = Engine(adapter, journal, fixture_policy)
-            with self.assertRaisesRegex(DispatchError, "no verified persisted item"):
-                await engine.dispatch(TARGET, FIXTURE_TEXT, execute=True)
-            receipt = journal.get(OP)
-            self.assertEqual(receipt.stage, "unknown_send")
+            journal = Journal(db, SERVER)
+            engine = Engine(adapter, journal, 5)
+            receipt = await engine.dispatch(TARGET, FIXTURE_TEXT, execute=True)
+            self.assertEqual(receipt.stage, "unverified")
+            self.assertEqual(receipt.pending_id, PENDING)
             with self.assertRaisesRegex(DispatchError, "already recorded"):
                 await engine.dispatch(TARGET, FIXTURE_TEXT, execute=True)
             self.assertEqual(self.calls.count(("POST", f"{PATH}/events")), 1)
@@ -266,9 +263,19 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pending_result["reason"], "native_pending_input_unverified")
             self.assertFalse(pending_result["completion_verified"])
             self.assertEqual(self.calls, [])
-            with self.assertRaises(DispatchError):
-                await journal.release_terminal(receipt, adapter.client)
+            journal.finish(receipt, pending_result)
+            self.assertIsNotNone(db.execute("SELECT 1 FROM reservations").fetchone())
         db.close()
+
+    async def test_unavailable_exact_response_is_unverified_even_with_persisted_output(self):
+        adapter = await self.transport()
+        self.response_available = False
+        result = await reconcile(adapter.client, SID, ITEM)
+        self.assertEqual(result["reason"], "exact_response_unavailable")
+        self.assertEqual(result["response_id"], RID)
+        self.assertEqual(result["assistant_messages"], 1)
+        self.assertFalse(result["completion_verified"])
+        self.assertIsNone(result["text"])
 
     async def test_result_refuses_to_fetch_history_without_explicit_access(self):
         args = cli._build_parser().parse_args(["result", "--session-id", SID, "--item-id", ITEM])
@@ -277,24 +284,52 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
                 await cli._amain(args)
         opener.assert_not_called()
 
-    async def test_result_cli_hashes_identifiers_in_verified_response(self):
+    async def test_result_cli_preserves_opaque_ids_and_final_text(self):
         adapter = await self.transport()
         args = cli._build_parser().parse_args([
             "result", "--session-id", SID, "--item-id", ITEM, "--allow-history"
         ])
         result = await cli.cmd_result(adapter.client, args)
         self.assertTrue(result["completion_verified"])
-        for key in ("session_id", "item_id", "response_id"):
-            self.assertRegex(result[key], r"^sha256:[a-f0-9]{12}$")
+        self.assertEqual((result["session_id"], result["item_id"], result["response_id"]), (SID, ITEM, RID))
+        self.assertEqual(result["text"], ANSWER)
         self.assertNotIn(FIXTURE_TEXT, result.values())
+
+    async def test_cli_dispatch_status_result_reuses_journal(self):
+        adapter = await self.transport()
+        root = Path(self.enterContext(TemporaryDirectory())) / "state"
+        parser = cli._build_parser()
+        def args(*values):
+            return parser.parse_args(["--server", SERVER, *values])
+        with (
+            patch.object(cli, "state_path", return_value=root),
+            patch.object(cli, "_load_auth", return_value="synthetic-fixture"),
+            patch.object(cli, "_open_client", return_value=adapter.client),
+            patch.object(cli, "_prompt", return_value=FIXTURE_TEXT),
+            patch("omnigent_ctl.write_transport.open_client", return_value=(adapter.client, adapter.gate)),
+            patch.object(adapter.client, "close", return_value=None),
+        ):
+            receipt = await cli._amain(args(
+                "dispatch", "run", "--execute", "--operation-id", OP,
+                "--host-id", HOST, "--agent-id", AGENT, "--workspace", TARGET.workspace,
+            ))
+            self.assertEqual(receipt["stage"], "accepted")
+            status = await cli._amain(args("dispatch", "status", "--operation-id", OP, "--remote"))
+            self.assertTrue(status["remote"]["binding_matches"])
+            result = await cli._amain(args("result", "--operation-id", OP, "--allow-history"))
+            self.assertEqual(result["text"], ANSWER)
+            updated = await cli._amain(args("dispatch", "status", "--operation-id", OP))
+            self.assertEqual((updated["stage"], updated["response_id"]), ("completed", RID))
+        self.assertEqual(self.calls.count(("POST", "/v1/sessions")), 1)
+        self.assertEqual(self.calls.count(("POST", f"{PATH}/events")), 1)
 
     async def test_sse_pydantic_events_and_stream_end_are_not_terminal_evidence(self):
         adapter = await self.transport()
         events = [event async for event in adapter.client.sessions.stream(SID)]
         self.assertEqual(len(events), 1)
         self.assertIsInstance(events[0], SessionStatusEvent)
-        observed = await adapter.watch(SID)
+        observed = await adapter.watch(SID, 5)
         self.assertEqual(observed["event_count"], 1)
         self.assertFalse(observed["completion_verified"])
-        self.assertTrue(observed["session"]["runner_ready"])
-        self.assertNotIn("runner_id", observed["session"])
+        self.assertTrue(observed["runner_ready"])
+        self.assertNotIn("runner_id", observed)

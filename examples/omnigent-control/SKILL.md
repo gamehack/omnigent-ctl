@@ -1,19 +1,15 @@
 ---
 name: omnigent-control
-description: Read Omnigent 0.23.0 host, agent and session status using omnigent-ctl.
+description: Inspect Omnigent Hosts, Agents and Sessions, and dispatch or recover authorized turns using omnigent-ctl.
 ---
 
 # Omnigent control
 
-Install `omnigent-ctl` using the repository README. Use the operator's explicit HTTPS server or `OMNIGENT_CTL_SERVER`. Use the operator's configured authentication.
+Use the installed user launcher `$HOME/.local/bin/omnigent-ctl` from Kilo Bridge. Use `--server https://example.invalid --auth-loader cli` before each command or set `OMNIGENT_CTL_SERVER` to the same operator instance. Keep credentials and raw runner identifiers out of arguments and reports.
 
-```sh
-omnigent-ctl --server https://example.invalid --auth-loader cli hosts
-omnigent-ctl --server https://example.invalid --auth-loader cli agents --limit 5
-omnigent-ctl --server https://example.invalid --auth-loader cli sessions --limit 5
-omnigent-ctl --server https://example.invalid --auth-loader cli session conv_example1
-```
+1. Use `hosts` and `agents` to find compatible targets. Use `plan --host-id <host> --agent-id <agent>` to validate the pair. For an existing Session add `--session-id <session>`.
+2. Save one operation ID per authorized turn before dispatch. To create a Session, use `dispatch run --execute --operation-id <op> --host-id <host> --agent-id <agent> --workspace <absolute-path>`. To continue, use `dispatch resume --execute --operation-id <new-op> --host-id <host> --agent-id <agent> --session-id <session>`. Supply the prompt on stdin or through a private file with `--prompt-file`.
+3. Inspect the receipt using `dispatch status --operation-id <op> --remote`. Use `dispatch watch --operation-id <op>` for progress. Reuse the saved operation ID for recovery after a timeout. A receipt such as `unknown_create`, `unknown_send`, or `unverified` needs reconciliation.
+4. Use `result --operation-id <op> --allow-history` for the authorized operation. Report the result only when terminal evidence is verified. Idle, SSE closure, and queue acceptance are progress states. Keep unrelated Session history private.
 
-Use `plan` to inspect an explicitly supplied Host, Agent and absolute workspace path. An optional existing session ID checks the observed binding and runner liveness. Report unknown liveness and cost as unknown.
-
-Keep real IDs, URLs and command output in the operator's environment. Use only synthetic values when documenting examples. The available commands are read-only. Experimental `run` and `dispatch` are disabled.
+Use `sessions` and `session <session>` for metadata. Use `cancel --operation-id <op>` to report exact cancellation capability. Follow the repository's journal backup and recovery instructions for controller maintenance.

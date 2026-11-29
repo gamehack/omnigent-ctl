@@ -1,68 +1,49 @@
 # omnigent-ctl
 
-A Python CLI for reading Omnigent host status, the registered agent catalog, and session metadata. It also inspects candidate targets with a read-only `plan` command.
+A CLI and Skill for managing Omnigent 0.23.0 Hosts, Agents, and Sessions. The CLI uses Omnigent's configured harnesses and model defaults.
 
 ## Install
 
-Use Python 3.12 or later and an isolated environment.
+Use Python 3.12, Git, and uv in a clean checkout.
 
 ```sh
-git clone https://github.com/gamehack/omnigent-ctl.git
-cd omnigent-ctl
-python3.12 -m venv .venv
-.venv/bin/python -m pip install .
+uv sync --locked --no-dev --no-editable --python 3.12
 .venv/bin/omnigent-ctl --version
 ```
 
-The package pins [omnigent](https://pypi.org/project/omnigent/0.23.0/) and [omnigent-client](https://pypi.org/project/omnigent-client/0.23.0/) to 0.23.0. The CLI checks both installed distributions and the selected server's version before reading resources.
+The dependency lock pins Omnigent and its SDK to 0.23.0 and HTTPX to 0.28.1. Set `--server` or `OMNIGENT_CTL_SERVER` to an explicit HTTPS URL. `--auth-loader cli` uses the account already authenticated by the official CLI. The default `env` loader uses `OMNIGENT_CTL_TOKEN`. Keep credentials out of command arguments, prompts, and command output.
 
-Set `--server` or the non-secret `OMNIGENT_CTL_SERVER` variable to an explicit HTTPS URL. A flag takes precedence over the variable. The default auth loader uses a bearer token already supplied in `OMNIGENT_CTL_TOKEN` for that server. With `--auth-loader cli`, the CLI uses the existing account login for the selected server. Provision authentication separately and keep bearer tokens out of shell arguments and source files.
+For the shared Kilo Bridge entry point, use the [fixed-commit deployment and rollback procedure](docs/deployment.md) and [Skill template](examples/omnigent-control/SKILL.md).
 
-The CLI auth option uses the internal `omnigent.cli_auth.load_token` helper. Session reads use the pinned SDK's HTTP transport and path builder to retain pagination and runner liveness fields. Review both integrations before upgrading Omnigent.
-
-## Read-only commands
-
-All examples use a reserved domain and fictional IDs.
+## Find and validate a target
 
 ```sh
 export OMNIGENT_CTL_SERVER=https://example.invalid
-.venv/bin/omnigent-ctl --auth-loader cli hosts
-.venv/bin/omnigent-ctl --auth-loader cli agents --limit 5
-.venv/bin/omnigent-ctl --auth-loader cli sessions --limit 5
-.venv/bin/omnigent-ctl --auth-loader cli sessions --limit 5 --after conv_example1
-.venv/bin/omnigent-ctl --auth-loader cli session conv_example1
-.venv/bin/omnigent-ctl --auth-loader cli plan \
-  --host-id host_example1 --agent-id ag_example1 --workspace /workspace/example
+omnigent-ctl --auth-loader cli hosts
+omnigent-ctl --auth-loader cli agents --limit 20
+omnigent-ctl --auth-loader cli sessions --visibility mine --limit 10
+omnigent-ctl --auth-loader cli session conv_example
+omnigent-ctl --auth-loader cli plan \
+  --host-id host_example --agent-id ag_example --workspace /workspace/example
 ```
 
-- `hosts` reports host connection and harness configuration. `configured` is a configuration flag.
-- `agents --limit` caps the output after the SDK reads and deduplicates the catalog. The SDK controls its catalog requests.
-- `sessions` requests a single page. Both list limits default to 20 and accept 1–1000. Keep the filters and sort order fixed when paging. Use `last_id` with `--after` or `first_id` with `--before`. The server supplies the boundaries and `has_more`. On a stale cursor, the command exits with an error.
-- `session` reports a restricted set of metadata. Runner information is exposed as `runner_ready` (`true`, `false`, or `null` for unknown). Session list entries usually have unknown runner liveness. Output omits raw runner IDs, host and agent display names, titles, labels, and conversation content. Resource IDs and cursors are for local use.
-- `plan` checks the requested Host, registered Agent, configured harness, and absolute workspace path syntax. Optional `--session-id` checks an existing session's exact Host, Agent and harness binding and its reported runner liveness. The path is syntax-checked locally. Cost and the event protocol remain unverified, including when a model is named with `--model`.
+Choose a registered online Host and Agent with a compatible harness. For an existing Session, pass `--session-id` to `plan` to verify its Host, Agent, harness, and runner liveness. `sessions` returns a bounded page with cursors. Session metadata omits runner identifiers and history.
 
-Output is JSON. Failed requests return a nonzero exit code and a fixed stderr message. The default request deadline is 15 seconds and can be set with `--timeout`.
+## Dispatch through Kilo Bridge
 
-## Verification status
-
-Historical live read-only verification covered the upstream CLI's agent listing and host status checks and the server's version/health endpoints. This archive's commands, authentication branches, paging and output filtering were checked locally with fake SDK/server responses. Live authentication and the archived session reads remain to be verified for each deployment.
-
-`run` and `dispatch` are experimental and disabled. Both exit before authentication or any server request, including when `--execute` is supplied. End-to-end cost confirmation, target binding, and the event protocol have not been verified for remote writes.
-
-## Local tests
+Have ChatGPT use the installed `omnigent-control` Skill. Give the Host and Agent IDs, the intended workspace or existing Session ID, and one operation ID generated for the authorized turn. Keep that ID across bridge timeouts, restarts, and follow-up calls.
 
 ```sh
-PYTHONPATH=src python3.12 -m unittest discover -s tests -v
-python3.12 -m compileall -q src tests
-PYTHONPATH=src python3.12 -m omnigent_ctl --help
+omnigent-ctl --auth-loader cli dispatch run --execute \
+  --operation-id op_example --host-id host_example --agent-id ag_example \
+  --workspace /workspace/example < prompt.txt
+omnigent-ctl --auth-loader cli dispatch status --operation-id op_example --remote
+omnigent-ctl --auth-loader cli --timeout 10 dispatch watch --operation-id op_example
+omnigent-ctl --auth-loader cli result --operation-id op_example --allow-history
 ```
 
-These checks run without an Omnigent installation or account. The [Skill template](examples/omnigent-control/SKILL.md) can be copied into a compatible agent's skill directory.
+Use stdin or `--prompt-file` with a private UTF-8 file. Each `run` creates one Session on the specified registered Host, waits for a matching ready runner, and sends one message. To continue a Session, use `dispatch resume --execute --operation-id op_next --host-id host_example --agent-id ag_example --session-id conv_example` with the next prompt on stdin. After an uncertain invocation, use the same ID with `dispatch status` for recovery. Never allocate a new ID to replay an uncertain write.
 
-## Deployment
+`watch` reports SSE observation and fresh Session metadata. `result` checks the persisted input and matching typed Response. It returns a bounded final assistant message when terminal status is verified. Only request history for the intended turn. Native pending IDs and server deployments lacking exact Response lookup return `unverified`, keeping the Session reservation. `cancel --operation-id op_example` reports exact cancellation as unsupported on Server 0.23.0.
 
-Use the [fixed-commit deployment and rollback procedure](docs/deployment.md) to install from a passing GitHub `main` commit with a locked virtual environment.
-
-## Dispatch development
-
-See the [offline SDK protocol, journal, and production gates](docs/dispatch.md) for development version 0.2.0.
+See [SDK protocol and journal behavior](docs/dispatch.md) for binding and recovery details.

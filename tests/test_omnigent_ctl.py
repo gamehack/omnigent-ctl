@@ -317,14 +317,14 @@ class CliTest(unittest.TestCase):
 
     def test_offline_host_blocks_plan_before_catalog_read(self):
         self.host["status"] = "offline"
-        self.failure("host is offline", "plan", *PLAN)
+        self.failure("Host is unavailable", "plan", *PLAN)
         self.client.sessions.list_registered_agents.assert_not_awaited()
 
     def test_wrong_or_duplicate_host_has_no_fallback(self):
         for hosts in ([dict(self.host, host_id="host_other")], [self.host, self.host]):
             with self.subTest(hosts=hosts):
                 self.client.list_hosts.return_value = hosts
-                self.failure("host could not be uniquely identified", "plan", *PLAN)
+                self.failure("Host is unavailable", "plan", *PLAN)
         self.client.sessions.list_registered_agents.assert_not_awaited()
 
     def test_default_agent_harness_must_be_configured(self):
@@ -333,28 +333,20 @@ class CliTest(unittest.TestCase):
                 self.host["configured_harnesses"]["codex"] = config
                 self.failure("harness is unavailable", "plan", *PLAN)
 
-    def test_explicit_harness_must_match_agent(self):
-        self.host["configured_harnesses"]["claude"] = True
-        self.failure("harness does not match", "plan", *PLAN, "--harness", "claude")
-
     def test_plan_requires_absolute_workspace(self):
-        self.failure("absolute POSIX path", "plan", *PLAN[:-1], "workspace/example")
-        self.open.assert_not_called()
+        self.failure("absolute POSIX workspace", "plan", *PLAN[:-1], "workspace/example")
 
     def test_unknown_agent_fails(self):
         self.client.sessions.list_registered_agents.return_value = []
-        self.failure("agent could not be uniquely identified", "plan", *PLAN)
+        self.failure("Agent or its harness is unavailable", "plan", *PLAN)
 
-    def test_harness_and_model_string_do_not_resolve_cost_or_event_protocol(self):
-        plan = self.success("plan", *PLAN, "--model", RUNNER)["plan"]
+    def test_plan_derives_harness_from_catalog(self):
+        plan = self.success("plan", *PLAN)["plan"]
         self.assertTrue(plan["harness_configured"])
-        self.assertTrue(plan["model_requested"])
-        self.assertFalse(plan["model_cost_confirmed"])
-        self.assertFalse(plan["event_protocol_verified"])
+        self.assertEqual(plan["harness"], "codex")
         self.assertFalse(plan["will_create_session"])
         self.assertIsNone(plan["runner_ready"])
         self.client._http.get.assert_not_awaited()
-        self.failure("invalid arguments", "plan", *PLAN, "--confirm-cost", code=2)
 
     def test_existing_session_on_wrong_host_agent_or_harness_fails(self):
         for fields in (
@@ -362,20 +354,15 @@ class CliTest(unittest.TestCase):
         ):
             with self.subTest(fields=fields):
                 self.client._http.get.return_value = response(snapshot(**fields))
-                self.failure("binding does not match", "plan", *PLAN, "--session-id", SESSION)
+                self.failure("binding mismatch", "plan", *PLAN, "--session-id", SESSION)
 
-    def test_wrong_or_unconfirmed_runner_fails_without_lookup_or_fallback(self):
-        for fields in (
-            {"runner_id": None, "runner_online": True},
-            {"runner_id": "runner_wrong", "runner_online": False},
-            {"runner_online": None},
-            {"runner_online": "true"},
-            {"host_online": False},
-        ):
-            with self.subTest(fields=fields):
+    def test_unconfirmed_runner_is_reported_without_lookup(self):
+        for online in (None, False, "true"):
+            with self.subTest(online=online):
                 self.client._http.get.reset_mock()
-                self.client._http.get.return_value = response(snapshot(**fields))
-                self.failure("runner is offline or unverified", "plan", *PLAN, "--session-id", SESSION)
+                self.client._http.get.return_value = response(snapshot(runner_online=online))
+                plan = self.success("plan", *PLAN, "--session-id", SESSION)["plan"]
+                self.assertIsNot(plan["runner_ready"], True)
                 self.client._http.get.assert_awaited_once()
 
     def test_existing_runner_status_does_not_authorize_write(self):
@@ -384,12 +371,15 @@ class CliTest(unittest.TestCase):
         self.assertTrue(plan["runner_ready"])
         self.assertFalse(plan["will_create_session"])
 
-    def test_missing_execute_and_disabled_write_abort_before_sdk(self):
-        for command in ("run", "dispatch"):
-            with self.subTest(command=command):
-                self.failure("requires --execute", command, *PLAN, server=None)
-                self.failure("remote write disabled", command, *PLAN, "--execute", "--model", "fixture")
+    def test_missing_execute_aborts_before_sdk(self):
+        self.failure("require --execute", "dispatch", "run",
+                     "--operation-id", "op_fixture", *PLAN, server=None)
         self.versions.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_cancel_reports_unsupported_without_network(self):
+        result = self.success("cancel", "--operation-id", "op_fixture", server=None)
+        self.assertEqual(result["status"], "unsupported")
         self.open.assert_not_called()
 
     def test_timeout_is_sanitized_and_closes_without_retry(self):

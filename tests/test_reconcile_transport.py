@@ -25,7 +25,7 @@ def user():
 
 def assistant(rid=RID, **kwargs):
     row = {"id": "msg_fixture", "type": "message", "role": "assistant",
-           "response_id": rid, "status": "completed", "content": SECRET}
+           "response_id": rid, "status": "completed", "content": [{"type": "output_text", "text": "fixture answer"}]}
     row.update(kwargs)
     return row
 
@@ -64,6 +64,26 @@ class ReconcileTest(unittest.IsolatedAsyncioTestCase):
             user(), assistant(interrupted=True),
             assistant(id="msg_other", phase="commentary")])
         self.assertEqual((await reconcile(self.client, SID, ITEM))["assistant_messages"], 0)
+
+    async def test_final_text_is_bounded_and_excludes_other_roles(self):
+        chunks = [{"type": "reasoning", "text": SECRET}, {"type": "output_text", "text": "a" * 9000}]
+        self.client.sessions.list_items.return_value = page([
+            user(), assistant(phase="commentary"),
+            assistant(id="msg_final", content=chunks, phase="final_answer"),
+        ])
+        result = await reconcile(self.client, SID, ITEM)
+        self.assertTrue(result["text_truncated"])
+        self.assertEqual(len(result["text"]), 8192)
+        self.assertNotIn(SECRET, result["text"])
+
+    async def test_credentials_withhold_final_text(self):
+        self.client.sessions.list_items.return_value = page([
+            user(), assistant(content=[{"type": "output_text", "text": SECRET}]),
+        ])
+        result = await reconcile(self.client, SID, ITEM)
+        self.assertTrue(result["completion_verified"])
+        self.assertIsNone(result["text"])
+        self.assertEqual(result["reason"], "sensitive_output_withheld")
 
     async def test_missing_input_no_response_lookup(self):
         self.client.sessions.list_items.return_value = page([assistant()])
@@ -127,26 +147,26 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
                                content=json.dumps(self.body if body is None else body).encode())
 
     async def test_exact_write_once(self):
-        self.gate.arm("/v1/sessions", self.body)
-        await self.gate(self.request())
-        with self.assertRaises(DispatchError):
+        with self.gate.permit("/v1/sessions", self.body):
             await self.gate(self.request())
+            with self.assertRaises(DispatchError):
+                await self.gate(self.request())
 
     async def test_unarmed_write(self):
         with self.assertRaises(DispatchError):
             await self.gate(self.request())
 
     async def test_wrong_body_consumes_permit(self):
-        self.gate.arm("/v1/sessions", self.body)
-        with self.assertRaises(DispatchError):
-            await self.gate(self.request(body=dict(self.body, host_id="host_other")))
-        with self.assertRaises(DispatchError):
-            await self.gate(self.request())
+        with self.gate.permit("/v1/sessions", self.body):
+            with self.assertRaises(DispatchError):
+                await self.gate(self.request(body=dict(self.body, host_id="host_other")))
+            with self.assertRaises(DispatchError):
+                await self.gate(self.request())
 
     async def test_wrong_destination(self):
-        self.gate.arm("/v1/sessions", self.body)
-        with self.assertRaises(DispatchError):
-            await self.gate(self.request(path="/v1/sessions?x=1"))
+        with self.gate.permit("/v1/sessions", self.body):
+            with self.assertRaises(DispatchError):
+                await self.gate(self.request(path="/v1/sessions?x=1"))
 
     async def test_cross_origin_get(self):
         request = self.request(method="GET")
