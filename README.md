@@ -58,3 +58,7 @@ PYTHONPATH=src python3.12 -m omnigent_ctl --help
 ```
 
 These checks run without an Omnigent installation or account. The [Skill template](examples/omnigent-control/SKILL.md) can be copied into a compatible agent's skill directory.
+
+## Deployment
+
+Use the [fixed-commit deployment and rollback procedure](docs/deployment.md) to install from a passing GitHub `main` commit with a locked virtual environment.
