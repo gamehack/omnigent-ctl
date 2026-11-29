@@ -257,6 +257,14 @@ async def cmd_session_get(client: Any, args: argparse.Namespace) -> dict[str, An
     return _session_metadata(await _session_snapshot(client, args.server, args.session_id))
 
 
+async def cmd_result(client: Any, args: argparse.Namespace) -> dict[str, Any]:
+    from .reconcile import reconcile
+
+    return await reconcile(client, args.session_id, args.item_id,
+                           limit=args.limit, max_pages=args.max_pages,
+                           timeout=args.timeout)
+
+
 async def cmd_plan(client: Any, args: argparse.Namespace) -> dict[str, Any]:
     hosts = [host for host in await client.list_hosts() if host.get("host_id") == args.host_id]
     if len(hosts) != 1:
@@ -365,6 +373,14 @@ def _build_parser() -> Parser:
     session = commands.add_parser("session", help="Get session metadata and runner liveness")
     session.add_argument("session_id", type=_opaque_id)
     session.set_defaults(handler=cmd_session_get)
+
+    result = commands.add_parser("result", help="Reconcile an exact input item using persisted history")
+    result.add_argument("--session-id", type=_opaque_id, required=True)
+    result.add_argument("--item-id", type=_opaque_id, required=True)
+    result.add_argument("--limit", type=_page_limit, default=100)
+    result.add_argument("--max-pages", type=int, choices=range(1, 101), default=20,
+                        metavar="1-100")
+    result.set_defaults(handler=cmd_result)
 
     plan = commands.add_parser("plan", help="Inspect a target using read-only requests")
     plan.add_argument("--session-id", type=_opaque_id, help="check the binding of an existing session")
