@@ -186,6 +186,54 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.transport.send.assert_awaited_once()
 
 
+    async def test_distinct_operation_cannot_send_to_reserved_session(self):
+        first = await self.run_task(session_id=SID)
+        from dataclasses import replace
+        second = replace(TARGET, operation_id="22222222222222222222222222222222")
+        with self.assertRaisesRegex(DispatchError, "pre-send"):
+            await self.engine.dispatch(second, "other prompt", execute=True, session_id=SID)
+        self.transport.send.assert_awaited_once()
+        self.assertEqual(first.stage, "accepted")
+        self.assertEqual(self.journal.get(second.operation_id).stage, "blocked")
+
+    async def test_reservation_survives_journal_reopen(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "journal.sqlite"
+            db = sqlite3.connect(path)
+            journal = Journal(db)
+            journal.claim(OP)
+            receipt = journal.advance(journal.get(OP), "created", session_id=SID)
+            journal.reserve_session(receipt)
+            db.close()
+            db = sqlite3.connect(path)
+            try:
+                journal = Journal(db)
+                other = "22222222222222222222222222222222"
+                journal.claim(other)
+                receipt = journal.advance(journal.get(other), "created", session_id=SID)
+                with self.assertRaisesRegex(DispatchError, "already reserved"):
+                    journal.reserve_session(receipt)
+            finally:
+                db.close()
+
+    async def test_verified_terminal_only_releases_matching_reservation(self):
+        from dataclasses import replace
+        first = await self.run_task(session_id=SID)
+        evidence = {"session_id": SID, "item_id": ITEM, "response_id": "resp_fixture",
+                    "status": "completed", "completion_verified": True}
+        with self.assertRaises(DispatchError):
+            self.journal.release_terminal(first, dict(evidence, item_id="item_other"))
+        with self.assertRaises(DispatchError):
+            self.journal.release_terminal(first, dict(evidence, completion_verified=False))
+        self.journal.release_terminal(first, evidence)
+        second = replace(TARGET, operation_id="22222222222222222222222222222222")
+        result = await self.engine.dispatch(second, "next prompt", execute=True, session_id=SID)
+        self.assertEqual(result.stage, "accepted")
+        self.assertEqual(self.transport.send.await_count, 2)
+
+
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_exact_sdk_arguments_and_wire_payload(self):
         client = Mock()
