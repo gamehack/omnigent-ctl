@@ -151,7 +151,7 @@ class CliTest(unittest.TestCase):
     def test_version_and_help_need_no_sdk_or_server(self):
         code, out, err = self.invoke("--version", server=None)
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("omnigent-ctl 0.1.0", out)
+        self.assertIn(f"omnigent-ctl {cli.__version__}", out)
         code, out, err = self.invoke("agents", "--help", server=None)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("--limit", out)

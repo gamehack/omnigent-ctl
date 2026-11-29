@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omnigent-ctl"
-version = "0.1.0"
+version = "0.1.1"
 description = "Read-only controls for Omnigent 0.23.0"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "omnigent==0.23.0",
     "omnigent-client==0.23.0",
+    "httpx==0.28.1",
 ]
 
 [project.scripts]
