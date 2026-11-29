@@ -130,6 +130,81 @@ class ReconcileTest(unittest.IsolatedAsyncioTestCase):
         self.client.sessions.list_items.side_effect = RuntimeError(SECRET)
         self.assertNotIn(SECRET, str(await reconcile(self.client, SID, ITEM)))
 
+    async def test_legacy_404_returns_matching_history_without_claiming_completion(self):
+        self.client.responses.get.side_effect = RuntimeError("fixture")
+        self.client.responses.get.side_effect.status_code = 404
+        result = await reconcile(self.client, SID, ITEM)
+        self.assertFalse(result["completion_verified"])
+        self.assertIsNone(result["text"])
+        self.assertEqual(result["history_observation"]["relation"], "same_response_id")
+        self.assertEqual(result["history_observation"]["text"], "fixture answer")
+
+    async def test_distinct_runner_response_observed_but_not_attributed(self):
+        error = RuntimeError("fixture")
+        error.status_code = 404
+        self.client.responses.get.side_effect = error
+        self.client.sessions.list_items.side_effect = [
+            page([user()], True), page([assistant("resp_runner", phase="final_answer")])]
+        result = await reconcile(self.client, SID, ITEM, limit=1)
+        self.assertFalse(result["completion_verified"])
+        self.assertIsNone(result["text"])
+        self.assertEqual(result["response_id"], RID)
+        observed = result["history_observation"]
+        self.assertEqual(observed["response_id"], "resp_runner")
+        self.assertEqual(observed["relation"], "session_history_only")
+        self.assertEqual(observed["text"], "fixture answer")
+
+    async def test_404_does_not_observe_output_of_later_input(self):
+        error = RuntimeError("fixture")
+        error.status_code = 404
+        self.client.responses.get.side_effect = error
+        self.client.sessions.list_items.return_value = page([
+            user(), dict(user(), id="item_later", response_id="resp_later"),
+            assistant("resp_later")])
+        result = await reconcile(self.client, SID, ITEM)
+        self.assertIsNone(result["history_observation"])
+
+    async def test_history_fallback_excludes_partial_and_sensitive_output(self):
+        error = RuntimeError("fixture")
+        error.status_code = 404
+        self.client.responses.get.side_effect = error
+        self.client.sessions.list_items.return_value = page([
+            user(), assistant("resp_other", interrupted=True),
+            assistant("resp_runner", id="msg_final", phase="final_answer",
+                      content=[{"type": "output_text", "text": SECRET}])])
+        result = await reconcile(self.client, SID, ITEM)
+        self.assertTrue(result["history_observation"]["text_withheld"])
+        self.assertIsNone(result["history_observation"]["text"])
+        self.assertNotIn(SECRET, str(result))
+
+    async def test_session_result_uses_only_session_api_and_latest_input(self):
+        self.client.sessions.get = AsyncMock(return_value=SimpleNamespace(id=SID, status="idle"))
+        self.client.sessions.list_items.return_value = page([
+            user(), assistant(), dict(user(), id="item_later", response_id="resp_later"),
+            assistant("resp_runner", id="msg_latest", phase="final_answer",
+                      content=[{"type": "output_text", "text": "latest answer"}])])
+        result = await reconcile(self.client, SID, None)
+        self.assertEqual(result["scope"], "session")
+        self.assertEqual(result["session_status"], "idle")
+        self.assertFalse(result["completion_verified"])
+        self.assertEqual(result["history_observation"]["text"], "latest answer")
+        self.client.responses.get.assert_not_awaited()
+
+    async def test_session_result_does_not_return_previous_turn_while_waiting(self):
+        self.client.sessions.get = AsyncMock(return_value=SimpleNamespace(id=SID, status="running"))
+        self.client.sessions.list_items.return_value = page([
+            user(), assistant(), dict(user(), id="item_later", response_id="resp_later")])
+        result = await reconcile(self.client, SID, None)
+        self.assertEqual(result["session_status"], "running")
+        self.assertIsNone(result["history_observation"])
+        self.client.responses.get.assert_not_awaited()
+
+    async def test_history_observation_requires_full_pagination(self):
+        self.client.sessions.list_items.return_value = page([user(), assistant()], True)
+        result = await reconcile(self.client, SID, ITEM, max_pages=1)
+        self.assertIsNone(result["history_observation"])
+        self.assertFalse(result["completion_verified"])
+
     async def test_invalid_id_no_read(self):
         with self.assertRaises(DispatchError):
             await reconcile(self.client, SID, SECRET)

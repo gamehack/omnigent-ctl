@@ -75,6 +75,8 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
         self.response_id = RID
         self.response_state = "completed"
         self.response_available = True
+        self.output_response_id = RID
+        self.session_result_mode = False
         self.enterContext(warnings.catch_warnings())
         warnings.filterwarnings(
             "ignore", message=r"ResponsesNamespace\.get\(\) is deprecated;.*", category=DeprecationWarning
@@ -129,8 +131,12 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
             }], "has_more": False})
         if path == PATH:
             self.assertEqual(request.url.params.get("include_items"), "false")
-            self.assertEqual(request.url.params.get("include_liveness"), "true")
-            self.assertEqual(request.url.params.get("include_live_status"), "false")
+            if self.session_result_mode:
+                self.assertEqual(request.url.params.get("include_liveness"), "false")
+                self.assertEqual(request.url.params.get("include_usage"), "false")
+            else:
+                self.assertEqual(request.url.params.get("include_liveness"), "true")
+                self.assertEqual(request.url.params.get("include_live_status"), "false")
             return httpx.Response(200, json=self.snapshot())
         if path == f"{PATH}/items":
             cursor = request.url.params.get("after")
@@ -138,7 +144,7 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
             if cursor is None:
                 return httpx.Response(200, json=history(item(ITEM, "user"), more=True))
             self.assertTrue(cursor == ITEM)
-            return httpx.Response(200, json=history(item(OUTPUT, "assistant")))
+            return httpx.Response(200, json=history(item(OUTPUT, "assistant", self.output_response_id)))
         if path == f"/v1/responses/{RID}":
             if not self.response_available:
                 return httpx.Response(404, json={"detail": "Not Found"})
@@ -276,6 +282,41 @@ class SdkFixtureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["assistant_messages"], 1)
         self.assertFalse(result["completion_verified"])
         self.assertIsNone(result["text"])
+
+    async def test_legacy_404_with_distinct_runner_response_uses_history(self):
+        adapter = await self.transport()
+        self.response_available = False
+        self.output_response_id = "resp_runner_fixture"
+        result = await reconcile(adapter.client, SID, ITEM)
+        self.assertFalse(result["completion_verified"])
+        self.assertEqual(result["response_id"], RID)
+        self.assertEqual(result["assistant_messages"], 0)
+        self.assertIsNone(result["text"])
+        observed = result["history_observation"]
+        self.assertEqual(observed["response_id"], self.output_response_id)
+        self.assertEqual(observed["relation"], "session_history_only")
+        self.assertEqual(observed["text"], ANSWER)
+        self.assertNotIn(FIXTURE_TEXT, str(result))
+
+    async def test_session_result_cli_uses_no_legacy_response_endpoint(self):
+        adapter = await self.transport()
+        self.session_result_mode = True
+        self.response_available = False
+        self.output_response_id = "resp_runner_fixture"
+        parser = cli._build_parser()
+        args = parser.parse_args(["--server", SERVER, "result", "--session-id", SID, "--allow-history"])
+        with (
+            patch.object(cli, "_open_client", return_value=adapter.client),
+            patch.object(adapter.client, "close", return_value=None),
+        ):
+            result = await cli._amain(args)
+        self.assertEqual(result["scope"], "session")
+        self.assertEqual(result["session_status"], "idle")
+        self.assertFalse(result["completion_verified"])
+        self.assertEqual(result["history_observation"]["text"], ANSWER)
+        self.assertEqual(result["history_observation"]["response_id"], self.output_response_id)
+        self.assertFalse(any(path.startswith("/v1/responses/") for _, path in self.calls))
+        self.assertTrue(all(method == "GET" for method, _ in self.calls))
 
     async def test_result_refuses_to_fetch_history_without_explicit_access(self):
         args = cli._build_parser().parse_args(["result", "--session-id", SID, "--item-id", ITEM])

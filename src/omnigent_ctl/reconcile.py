@@ -37,25 +37,47 @@ def _message_text(row):
     return "\n".join(texts) if texts else None
 
 
-async def reconcile(client: Any, session_id: str, item_id: str, *,
+def _observation(row, relation):
+    """A visible persisted message, not a statement about turn completion."""
+    if row is None:
+        return None
+    text = _message_text(row)
+    if not text or not safe_id(row.get("id")) or not safe_id(row.get("response_id")):
+        return None
+    sensitive = bool(_SENSITIVE.search(text))
+    return {
+        "item_id": row["id"], "response_id": row["response_id"],
+        "relation": relation, "phase": row.get("phase"),
+        "text": None if sensitive else text[:_TEXT_LIMIT],
+        "text_truncated": not sensitive and len(text) > _TEXT_LIMIT,
+        "text_withheld": sensitive,
+    }
+
+
+async def reconcile(client: Any, session_id: str, item_id: str | None, *,
                     limit: int = 100, max_pages: int = 20,
                     timeout: float = 30) -> dict[str, Any]:
     """Find the exact persisted user input, then verify its response.
 
-    Never match by message text, time, latest turn, idle state, or SSE closure.
-    Missing inputs/response IDs, stale cursors, incomplete walks, native pending
-    IDs and absent response conversation metadata remain unverified.
-    Only exact terminal responses can return a bounded final message.
+    Exact operation completion never relies on text, time, latest turn, idle
+    state or SSE closure. The independent history_observation contains a
+    bounded visible message from the same session, explicitly not terminal
+    proof. With item_id=None, this is a session-scoped transcript query.
     """
     pending = is_pending_id(item_id)
-    if not safe_id(session_id) or not (safe_id(item_id) or pending):
+    session_only = item_id is None
+    if not safe_id(session_id) or not (session_only or safe_id(item_id) or pending):
         raise DispatchError("invalid reconciliation identifiers")
     if not 1 <= limit <= 1000 or not 1 <= max_pages <= 100 or not 0 < timeout <= 120:
         raise DispatchError("invalid reconciliation bounds")
     result = {"session_id": session_id, "item_id": item_id, "response_id": None,
               "status": "unverified", "completion_verified": False,
               "pages": 0, "assistant_messages": 0, "reason": "input_not_found",
-              "text": None, "text_truncated": False}
+              "text": None, "text_truncated": False,
+              "history_observation": None}
+    if session_only:
+        result["scope"] = "session"
+        result["session_status"] = None
     if pending:
         result["reason"] = "native_pending_input_unverified"
         return result
@@ -65,6 +87,12 @@ async def reconcile(client: Any, session_id: str, item_id: str, *,
     visible = 0
     final_text = None
     unphased = None
+    exact_final_row = exact_unphased_row = None
+    observed_final = observed_unphased = None
+    # In operation mode only observe the transcript interval after the exact
+    # input and before a later visible user input. Session mode observes the
+    # latest such interval. Neither interval is exact Response attribution.
+    observing = session_only
     try:
         async with asyncio.timeout(timeout):
             for _ in range(max_pages):
@@ -87,6 +115,14 @@ async def reconcile(client: Any, session_id: str, item_id: str, *,
                             or row_id in seen):
                         raise DispatchError("duplicate or invalid history item")
                     seen.add(row_id)
+                    visible_user = (
+                        row.get("type") == "message" and row.get("role") == "user"
+                        and row.get("is_meta", False) is False
+                    )
+                    if session_only and visible_user:
+                        observed_final = observed_unphased = None
+                    elif not session_only and visible_user and row_id != item_id and observing:
+                        observing = False
                     if row_id == item_id:
                         rid = row.get("response_id")
                         if (row.get("type") != "message" or row.get("role") != "user"
@@ -95,14 +131,23 @@ async def reconcile(client: Any, session_id: str, item_id: str, *,
                             result["reason"] = "input_correlation_unverified"
                             return result
                         response_id = rid
-                    elif response_id and row.get("response_id") == response_id:
+                        observing = True
+                    else:
                         text = _message_text(row)
                         if text:
-                            visible += 1
-                            if row.get("phase") == "final_answer":
-                                final_text = text
-                            else:
-                                unphased = text
+                            if observing:
+                                if row.get("phase") == "final_answer":
+                                    observed_final = row
+                                else:
+                                    observed_unphased = row
+                            if response_id and row.get("response_id") == response_id:
+                                visible += 1
+                                if row.get("phase") == "final_answer":
+                                    final_text = text
+                                    exact_final_row = row
+                                else:
+                                    unphased = text
+                                    exact_unphased_row = row
                 if not page.has_more:
                     break
                 next_cursor = page.last_id
@@ -112,8 +157,25 @@ async def reconcile(client: Any, session_id: str, item_id: str, *,
             else:
                 result["reason"] = "history_page_budget_exhausted"
                 return result
+            if session_only:
+                # The SDK snapshot is a session-wide status, not a turn receipt.
+                snapshot = await client.sessions.get(
+                    session_id, include_items=False, include_liveness=False,
+                    include_usage=False)
+                if snapshot.id != session_id:
+                    result["reason"] = "session_binding_unverified"
+                    return result
+                status = snapshot.status
+                result["session_status"] = status if status in (
+                    "idle", "running", "waiting", "failed") else None
+                result["history_observation"] = _observation(
+                    observed_final or observed_unphased, "session_history_only")
+                result["reason"] = ("session_history_observed" if result["history_observation"]
+                                    else "session_history_no_visible_output")
+                return result
             if response_id is None:
                 return result
+            exact_row = exact_final_row or exact_unphased_row
             result["assistant_messages"] = visible
             result["response_id"] = response_id
             try:
@@ -123,6 +185,10 @@ async def reconcile(client: Any, session_id: str, item_id: str, *,
             except Exception as exc:
                 if getattr(exc, "status_code", None) in (404, 405, 410, 501):
                     result["reason"] = "exact_response_unavailable"
+                    result["history_observation"] = _observation(
+                        exact_row or observed_final or observed_unphased,
+                        "same_response_id" if exact_row else "session_history_only",
+                    )
                     return result
                 raise
             if (response.id != response_id
