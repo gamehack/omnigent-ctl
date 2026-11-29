@@ -62,3 +62,7 @@ These checks run without an Omnigent installation or account. The [Skill templat
 ## Deployment
 
 Use the [fixed-commit deployment and rollback procedure](docs/deployment.md) to install from a passing GitHub `main` commit with a locked virtual environment.
+
+## Dispatch development
+
+See the [offline SDK protocol, journal, and production gates](docs/dispatch.md) for development version 0.2.0.

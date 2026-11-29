@@ -16,6 +16,10 @@ from typing import Any, Awaitable, Callable, Protocol
 _ID = re.compile(r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}|(?:host|ag|conv|item|msg)_[a-zA-Z0-9]{1,64})")
 
 
+def is_pending_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"pending_[a-f0-9]{32}", value) is not None
+
+
 def safe_id(value: Any) -> str | None:
     return value if isinstance(value, str) and _ID.fullmatch(value) else None
 
@@ -90,28 +94,26 @@ class Journal:
             if cursor.rowcount != 1:
                 raise DispatchError("session already reserved; reconcile without sending")
 
-    def release_terminal(self, receipt: Receipt, evidence: dict[str, Any]) -> None:
-        """Trusted reconciliation caller only; not a user-supplied CLI flag.
+    async def release_terminal(self, receipt: Receipt, client: Any) -> None:
+        """Release after reconciling the exact acknowledged input through the SDK."""
+        from .reconcile import reconcile
 
-        Require a terminal result for this exact acknowledged input. Unknown
-        writes remain locked for manual, evidence-based reconciliation.
-        """
-        if (receipt.stage != "accepted" or not receipt.item_id
-                or evidence.get("completion_verified") is not True
-                or evidence.get("status") not in ("completed", "failed", "cancelled", "incomplete")
-                or evidence.get("session_id") != receipt.session_id
-                or evidence.get("item_id") != receipt.item_id
-                or not isinstance(evidence.get("response_id"), str)
-                or self.get(receipt.operation_id) != receipt):
+        if (receipt.stage != "accepted" or not safe_id(receipt.session_id)
+                or not safe_id(receipt.item_id) or self.get(receipt.operation_id) != receipt):
+            raise DispatchError("terminal evidence does not match reserved operation")
+        evidence = await reconcile(client, receipt.session_id, receipt.item_id)
+        if not evidence["completion_verified"]:
             raise DispatchError("terminal evidence does not match reserved operation")
         with self.db:
             cursor = self.db.execute(
-                "DELETE FROM dispatch_session_reservations "
-                "WHERE session_id=? AND operation_id=?",
-                (receipt.session_id, receipt.operation_id),
+                "DELETE FROM dispatch_session_reservations WHERE session_id=? AND operation_id=? "
+                "AND EXISTS (SELECT 1 FROM dispatch_operations WHERE operation_id=? "
+                "AND stage='accepted' AND session_id=? AND item_id=?)",
+                (receipt.session_id, receipt.operation_id, receipt.operation_id,
+                 receipt.session_id, receipt.item_id),
             )
             if cursor.rowcount != 1:
-                raise DispatchError("session reservation not found")
+                raise DispatchError("matching session reservation not found")
 
     def get(self, operation_id: str) -> Receipt | None:
         row = self.db.execute(
@@ -195,19 +197,20 @@ class Engine:
     def _ready(target: Target, sid: str, snapshot: dict[str, Any]) -> bool:
         # No matching by display names and no resolving another runner.
         for key, expected in (("id", sid), ("host_id", target.host_id),
-                              ("agent_id", target.agent_id), ("harness", target.harness),
-                              ("llm_model", target.model)):
+                              ("agent_id", target.agent_id), ("harness", target.harness)):
             if snapshot.get(key) != expected:
                 raise DispatchError("session binding or model mismatch")
+        override = snapshot.get("model_override")
+        model = snapshot.get("llm_model") if override is None else override
+        if model != target.model:
+            raise DispatchError("session binding or model mismatch")
         if snapshot.get("archived") is not False:
             raise DispatchError("session archive state unverified")
         if snapshot.get("status") not in ("idle", "running", "waiting"):
             raise DispatchError("session state unverified")
-        runner = snapshot.get("runner_id")
         return (snapshot.get("status") == "idle"
                 and snapshot.get("host_online") is True
-                and snapshot.get("runner_online") is True
-                and isinstance(runner, str) and bool(runner.strip()))
+                and snapshot.get("runner_ready") is True)
 
     async def _wait_ready(self, target: Target, sid: str) -> None:
         async with asyncio.timeout(self.ready_timeout):
@@ -267,21 +270,24 @@ class Engine:
         receipt = self.journal.advance(receipt, "sending")
         try:
             ack = await asyncio.wait_for(self.transport.send(sid, prompt), self.timeout)
-            item_id = safe_id(ack.get("item_id")) if isinstance(ack, dict) else None
-            if not isinstance(ack, dict) or ack.get("queued") is not True or item_id is None:
+            if not isinstance(ack, dict) or ack.get("queued") is not True:
                 raise DispatchError("message acceptance unverified")
         except (Exception, asyncio.CancelledError):
             self.journal.advance(receipt, "unknown_send")
             raise DispatchError("message outcome unknown; reconcile without retry") from None
+        item_id = safe_id(ack.get("item_id"))
+        if item_id is None:
+            self.journal.advance(receipt, "unknown_send")
+            if is_pending_id(ack.get("pending_id")):
+                raise DispatchError("native pending input has no verified persisted item; no retry")
+            raise DispatchError("message outcome unknown; reconcile without retry")
         return self.journal.advance(receipt, "accepted", item_id=item_id)
 
 
-class SDKTransport:
+class _SDKTransport:
     """Pinned SDK adapter. Requires separately audited client/write transport.
 
-    Do not remove the existing CLI GET-only hook to use this adapter. The
-    production authentication, request allowlist and cost policy are a separate
-    integration gate; this class does not construct or authenticate a client.
+    The fixture factory attaches the one-shot hook to an offline client.
     """
     def __init__(self, client: Any, server: str):
         self.client = client
@@ -301,8 +307,16 @@ class SDKTransport:
         return result.id
 
     async def snapshot(self, session_id: str):
-        from .cli import _session_snapshot
-        return await _session_snapshot(self.client, self.server, session_id)
+        from .cli import _session_metadata, _session_snapshot
+
+        raw = await _session_snapshot(self.client, self.server, session_id)
+        projected = _session_metadata(raw)
+        return {
+            **projected, "id": projected["session_id"],
+            **{key: raw.get(key) for key in (
+                "host_id", "agent_id", "harness", "llm_model", "model_override", "host_online"
+            )},
+        }
 
     async def send(self, session_id: str, prompt: str):
         return await self.client.sessions.post_event(session_id, {
@@ -330,10 +344,11 @@ class SDKTransport:
                     await asyncio.wait_for(stream.aclose(), timeout)
                 except Exception:
                     disconnected = True
-        from .cli import _session_metadata
         try:
             snapshot = await asyncio.wait_for(self.snapshot(session_id), timeout)
-            metadata = _session_metadata(snapshot)
+            metadata = {key: snapshot.get(key) for key in (
+                "session_id", "status", "created_at", "updated_at", "archived", "runner_ready"
+            )}
         except Exception:
             metadata = None
         return {"event_count": count, "disconnected": disconnected,

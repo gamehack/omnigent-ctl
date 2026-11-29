@@ -6,12 +6,13 @@ may arm a write after those independent gates are satisfied.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from urllib.parse import urlsplit
 
 from .cli import _server_url, _installed_versions
-from .dispatch import DispatchError, Target, safe_id, SDKTransport
+from .dispatch import DispatchError, Target, safe_id, _SDKTransport
 
 
 class WriteGate:
@@ -59,64 +60,62 @@ async def reject_write_redirect(response: Any) -> None:
         raise DispatchError("write redirect blocked; reconcile outcome")
 
 
-class RestrictedSDKTransport(SDKTransport):
+class _RestrictedSDKTransport(_SDKTransport):
     """Serial, one-per-operation write permits, no SDK replica routing.
 
-    Construct through open_restricted only after independent policy review.
-    A server-side binding lock remains a live-integration prerequisite.
+    Construct through open_offline_transport for SDK protocol tests.
     """
     def __init__(self, client: Any, server: str, gate: WriteGate):
         super().__init__(client, server)
         self.gate = gate
+        self._write_lock = asyncio.Lock()
 
     async def create(self, target: Target):
         target.validate()
-        self.gate.arm("/v1/sessions", {
-            "agent_id": target.agent_id, "host_id": target.host_id,
-            "workspace": target.workspace,
-        })
-        try:
-            return await super().create(target)
-        finally:
-            self.gate.clear()
+        async with self._write_lock:
+            self.gate.arm("/v1/sessions", {
+                "agent_id": target.agent_id, "host_id": target.host_id,
+                "workspace": target.workspace,
+            })
+            try:
+                return await super().create(target)
+            finally:
+                self.gate.clear()
 
     async def send(self, session_id: str, prompt: str):
         if not safe_id(session_id) or not isinstance(prompt, str) or not prompt.strip():
             raise DispatchError("invalid message destination or prompt")
-        self.gate.arm(f"/v1/sessions/{session_id}/events", {
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
-        })
-        try:
-            return await super().send(session_id, prompt)
-        finally:
-            self.gate.clear()
+        async with self._write_lock:
+            self.gate.arm(f"/v1/sessions/{session_id}/events", {
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
+            })
+            try:
+                return await super().send(session_id, prompt)
+            finally:
+                self.gate.clear()
 
 
-async def open_restricted(server: str, token: str, *, timeout: float = 30):
-    """Separate experimental client; caller owns closing its SDK client.
+async def open_offline_transport(server: str, transport: Any = None, *, timeout: float = 30):
+    """Use the actual SDK with a synthetic bearer and an in-process fixture."""
+    import httpx
+    from omnigent_client import OmnigentClient
 
-    Static bearer only, no secret logging or implicit auth lookup, no redirects
-    on writes, no retry transport. Deliberately not exposed by the CLI.
-    """
-    if not isinstance(token, str) or not token or not token.isascii() or any(
-        ord(c) < 33 or ord(c) == 127 for c in token
-    ):
-        raise DispatchError("authentication unavailable")
+    if type(transport) is not httpx.MockTransport:
+        raise DispatchError("network writes are unavailable")
     if not 0 < timeout <= 120:
         raise DispatchError("invalid timeout")
     _installed_versions()
     gate = WriteGate(server)
-    from omnigent_client import OmnigentClient
     client = OmnigentClient(base_url=gate.server,
-                            headers={"Authorization": f"Bearer {token}"},
-                            timeout=timeout, request_hooks=[gate])
+                            headers={"Authorization": "Bearer synthetic-fixture"},
+                            timeout=timeout, request_hooks=[gate], transport=transport)
     try:
         client._http.event_hooks["response"].append(reject_write_redirect)
-        async with __import__("asyncio").timeout(timeout):
+        async with asyncio.timeout(timeout):
             if (await client.info()).get("server_version") != "0.23.0":
                 raise DispatchError("server version mismatch")
-        return RestrictedSDKTransport(client, gate.server, gate)
+        return _RestrictedSDKTransport(client, gate.server, gate)
     except BaseException:
         try:
             await client.close()

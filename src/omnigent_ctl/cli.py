@@ -258,11 +258,17 @@ async def cmd_session_get(client: Any, args: argparse.Namespace) -> dict[str, An
 
 
 async def cmd_result(client: Any, args: argparse.Namespace) -> dict[str, Any]:
+    from hashlib import sha256
     from .reconcile import reconcile
 
-    return await reconcile(client, args.session_id, args.item_id,
-                           limit=args.limit, max_pages=args.max_pages,
-                           timeout=args.timeout)
+    result = await reconcile(client, args.session_id, args.item_id,
+                             limit=args.limit, max_pages=args.max_pages,
+                             timeout=args.timeout)
+    for key in ("session_id", "item_id", "response_id"):
+        value = result[key]
+        if value is not None:
+            result[key] = "sha256:" + sha256(value.encode()).hexdigest()[:12]
+    return result
 
 
 async def cmd_plan(client: Any, args: argparse.Namespace) -> dict[str, Any]:
@@ -375,6 +381,8 @@ def _build_parser() -> Parser:
     session.set_defaults(handler=cmd_session_get)
 
     result = commands.add_parser("result", help="Reconcile an exact input item using persisted history")
+    result.add_argument("--allow-history", action="store_true",
+                        help="allow fetching persisted history including item bodies")
     result.add_argument("--session-id", type=_opaque_id, required=True)
     result.add_argument("--item-id", type=_opaque_id, required=True)
     result.add_argument("--limit", type=_page_limit, default=100)
@@ -402,6 +410,9 @@ async def _amain(args: argparse.Namespace) -> dict[str, Any]:
         if not args.execute:
             raise CtlError("experimental remote write requires --execute")
         raise CtlError("experimental remote write disabled (cost, binding and event protocol unverified)")
+
+    if args.command == "result" and not args.allow_history:
+        raise CtlError("result requires explicit history access (--allow-history)")
 
     args.server = _server_url(args.server if args.server is not None else os.getenv("OMNIGENT_CTL_SERVER"))
     if args.command == "plan" and not PurePosixPath(args.workspace).is_absolute():

@@ -1,100 +1,39 @@
-# Directed dispatch (0.2 development)
+# Directed dispatch development
 
-The deployed 0.1 CLI remains GET-only. This branch adds an experimental library
-core, not an enabled production dispatch command. The default CLI write guard
-and existing authentication transport are intentionally unchanged.
+The production release provides read-only commands. Development version 0.2.0 contains a journal, a reconciliation API and a write protocol fixture. The CLI blocks `run` and `dispatch` before authentication. The SDK write adapter accepts only an in-process `httpx.MockTransport` and uses synthetic authentication. Keep this branch outside production while the gates below are unresolved.
 
-## Protocol
+## Offline SDK evidence
 
-The adapter follows the version-tagged upstream SDK:
-[create_from_agent_id and post_event](https://github.com/omnigent-ai/omnigent/blob/v0.23.0/sdks/python-client/omnigent_client/_sessions.py).
-The user-message event is sent only after checking a freshly retrieved session
-against the requested host, agent, harness, model and runner liveness.
+```sh
+uv sync --locked --no-dev --no-editable --python 3.12
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
+```
 
-Stages: claimed -> creating -> created -> sending -> accepted.
-A continuation starts at claimed -> created using an explicit session ID.
-Blocked means no message was sent. Unknown create/send means the server-side
-outcome is unknown and must be reconciled, not blindly retried. Accepted means
-only that the input was queued, not that inference completed.
+Tests use installed `omnigent-client` and `omnigent` 0.23.0 with HTTPX 0.28.1. They exercise the SDK's request hook and real request serialization, upstream Pydantic wire models, and SDK deserialization. The SDK returns `Session` and `Response` dataclasses. `list_items` returns `PaginatedList` with flattened dictionaries in its `data` field. The session stream parses `event:` and `data:` frames into upstream Pydantic event models. Stream end, idle status and an accepted input are observational signals.
 
-A host-targeted create can outlive the caller's timeout. The private SQLite
-journal commits write intent before the network call and forbids replay of a
-recorded operation ID, including after process restart. The orchestrator must
-persist the operation ID and journal outside disposable compute and reuse that
-ID during reconciliation; new IDs must not be used to bypass an unknown outcome.
-This is local at-most-once invocation protection, not server-side idempotency
-or an exactly-once execution guarantee.
+The plain SDK follows same-origin redirects by default. The fixture gate rejects POST redirects before HTTPX can replay them or convert them to GET and consumes its exact destination/body permit once. The CLI authentication factory's routing transport can replay on `wrong_replica`. The fixture does not use that factory. Tests cover the redirect and replica cases and an indeterminate HTTP timeout. A host-targeted SDK create extends its HTTP read timeout to at least 3660 seconds. A client deadline can expire while server-side work continues.
 
-## Integration gates
+## Server binding and cost gates
 
-- Independent authorization and billing/model verification must be implemented
-  against the actual deployment. A model string, host capability or caller flag
-  is not billing evidence. The trusted authorization callback is mandatory and
-  is checked again before sending.
-- A separate authenticated SDK transport must allow only the required write
-  endpoints, disable automatic write retries and verify the server/package
-  versions; do not weaken the existing read-only CLI client.
-- Confirm exact host/session/model fields and input acknowledgement identifiers
-  against real 0.23.0 responses. No host, runner or model fallback is permitted.
-- SSE is live-only; the experimental observer returns event count and a
-  reconciled metadata snapshot without exposing event bodies or runner IDs.
-  Stream closure, idle state or a queued input does not establish completion.
-  Correlation of persisted assistant output with the submitted item and
-  terminal response, bounded history pagination, and a production result
-  retrieval command remain to be implemented.
-- The pre-send check is not an atomic server-side binding lock. Verify that
-  the service/runner cannot reroute or change the model between check and
-  dispatch before enabling real writes.
-- Cross-node shared journal coordination and atomic session turn reservations
-  are not provided by the SQLite fixture. Use a durable, appropriately
-  permissioned journal; ensure exclusive dispatch ownership for a session.
-- Live smoke tests require an explicitly authorized target, model/cost,
-  isolated workspace and prompt. Do not perform real inference in CI.
+In the installed 0.23.0 server source, the ordinary JSON create persists the requested external `host_id`. `_bind_and_launch_on_caller_host` authorizes the caller's Host and Session and atomically sets an empty runner binding before sending the launch frame on the selected connection. A successful create can retain the binding after a launch refusal. The first message can wait for the Host or launch another runner on its persisted Host. The managed relaunch path requires a sandbox provider. The audited external path does not choose a different Host automatically.
 
-The current tests use only synthetic identifiers, mock transports and an
-in-memory SQLite journal. No live credentials, actual sessions, infrastructure
-addresses, or model requests are required.
+The create-time atomic runner assignment is limited to that assignment. Other writers can change the session's runner and model. The message request has no compare-and-send precondition requiring the exact Host, runner and model observed by the client. The server's model-override reset path also documents native terminal fallback after a rejected model. A catalog result, launch acceptance, persisted model field, and pre-send snapshot leave effective model and routing unverified. The create SDK method does not accept a model override. Use an independently enforced server-side binding and model policy before enabling writes.
 
-## Second development increment
+Cost authorization requires evidence for the exact effective model and single-run budget, such as verifiable official pricing and account allowance plus enforcement, or the user's explicit model and per-run budget with a verifiable cost check. Host configuration, login, and a caller's model string are descriptive data. The fixture policy is scoped to synthetic tests. There is no production authorization implementation.
 
-`omnigent-ctl --server https://example.invalid --auth-loader cli result --session-id conv_example --item-id item_example --limit 100 --max-pages 20`
+## Journal and unknown outcomes
 
-The result command explicitly reads bounded session history and response
-metadata via SDK 0.23.0. It requires permission to read conversation history
-(the server returns item bodies, but the CLI never emits them). It matches an
-exact persisted user message ID, obtains its response ID from that item, and
-checks the response ID and conversation ID before accepting terminal status.
-It does not return text, tool payloads or credentials. Native pending input IDs
-which do not equal persisted item IDs remain unverified until a reliable
-mapping is established; no time or text matching is attempted. A verified
-terminal status is not necessarily successful: inspect status separately.
+Use one logical controller with one journal shared by its processes. Put the SQLite journal under durable per-user state, outside releases, checkouts and temporary directories. Restrict its parent to 0700 and the database and sidecar files to 0600. Verify local filesystem locking, available storage, access by the intended controller, and a tested recoverable backup before writing. Use a consistent SQLite backup such as the backup API and preserve the live controller's exclusive ownership during migrations. This repository does not provision a production journal or service.
 
-The isolated `write_transport` module uses a static bearer and the pinned SDK,
-rejects a non-origin-only server URL, and consumes one exact POST permit
-(destination and JSON body) before transmission. It rejects other write
-methods, cross-origin requests and write redirects. This is not a public
-CLI command or a substitute for cost/authorization and server-side binding
-verification. The existing CLI GET-only hook remains unchanged. Deployment
-must use one transport per operation, and verify actual SDK wire behavior
-and effective routing, including native harness behavior.
+The journal commits write intent before the SDK call. `unknown_create` and `unknown_send` block blind replay, including after restart. Do not allocate a new operation ID to repeat an unknown write. A reservation serializes turns to one session across processes sharing that database. It does not expire. Release uses a fresh reconciliation of the exact accepted item and checks the matching reservation and accepted receipt in the same SQL statement. External writers and other journals are outside that lock.
 
-No production write command is enabled. Live response availability, native
-pending-item mapping, correlated SSE terminal evidence, full result text
-delivery under explicit authorization, cross-node coordination, and atomic
-turn reservations still require verification or implementation.
+## Result and native inputs
 
-## Single-controller deployment and session serialization
+```sh
+omnigent-ctl --server https://example.invalid --auth-loader cli result \
+  --session-id conv_example --item-id item_example --allow-history
+```
 
-The production topology is one logical control node with distributed execution
-hosts. Do not deploy independent dispatcher journals to each executor. All
-controller processes for one server must share the same durable SQLite journal
-(on a local filesystem with SQLite locking support). Keep the journal outside
-release directories and include it in the controller migration/backup plan.
-The session reservation table prevents different operation IDs from sending
-overlapping turns to the same session through that journal. It persists across
-restart and is not an expiring lease. Release requires a trusted reconciler
-with matching accepted input ID, session ID and verified terminal response.
-Blocked or ambiguous writes retain reservations for evidence-based recovery.
-This is cooperative controller-side serialization, not an Omnigent server-side
-lock: external clients may still steer a session. The production CLI write gate
-remains disabled until real routing, cost and ownership checks are verified.
+The development command requires explicit access to history. The upstream history and response endpoints can return message bodies. The CLI emits only status and reconciliation metadata with hashed identifiers. It checks the exact persisted user item, its response ID, the response's matching ID and conversation ID, and the terminal status. `completed`, `failed`, `cancelled`, and `incomplete` are terminal outcomes. A terminal result and a successful test marker are separate checks.
+
+The native terminal event route can return `queued: true` and a `pending_id` without a persisted `item_id`. Such a receipt remains unknown for dispatch and unverified for results. It retains its reservation. The fixture confirms this behavior without time or text matching. Production must prove exact persisted correlation with the chosen harness before a live test.

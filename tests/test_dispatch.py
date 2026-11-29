@@ -2,10 +2,11 @@
 import asyncio
 import sqlite3
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from omnigent_ctl.dispatch import DispatchError, Engine, Journal, SDKTransport, Target
+from omnigent_ctl.dispatch import DispatchError, Engine, Journal, Target, _SDKTransport
 
 OP = "11111111111111111111111111111111"
 HOST = "host_fixture"
@@ -19,7 +20,7 @@ TARGET = Target(OP, HOST, AGENT, "codex", "fixture-model", "/tmp/fixture")
 def snapshot(**changes):
     data = dict(id=SID, host_id=HOST, agent_id=AGENT, harness="codex",
                 llm_model="fixture-model", archived=False, status="idle",
-                host_online=True, runner_online=True, runner_id=RUNNER)
+                host_online=True, runner_ready=True)
     data.update(changes)
     return data
 
@@ -38,7 +39,10 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.transport.create = AsyncMock(return_value=SID)
         self.transport.snapshot = AsyncMock(return_value=snapshot())
         self.transport.send = AsyncMock(return_value={"queued": True, "item_id": ITEM})
-        self.policy = AsyncMock(return_value=True)
+        allowed = {TARGET, replace(TARGET, operation_id="22222222222222222222222222222222")}
+        self.policy = AsyncMock(
+            side_effect=lambda target, phase: target in allowed and phase in {"create", "send", "continue"}
+        )
         self.engine = Engine(self.transport, self.journal, self.policy,
                              timeout=0.1, ready_timeout=0.02, poll_interval=0.001)
 
@@ -63,7 +67,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.transport.create.assert_not_awaited()
 
     async def test_unknown_cost_prevents_create(self):
-        self.policy.return_value = False
+        self.policy.side_effect = [False]
         with self.assertRaisesRegex(DispatchError, "cost unverified"):
             await self.run_task()
         self.assertIsNone(self.journal.get(OP))
@@ -108,7 +112,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.transport.send.assert_not_awaited()
 
     async def test_offline_runner_timeout(self):
-        self.transport.snapshot.return_value = snapshot(runner_online=False)
+        self.transport.snapshot.return_value = snapshot(runner_ready=False)
         with self.assertRaisesRegex(DispatchError, "pre-send"):
             await self.run_task()
         self.transport.create.assert_awaited_once()
@@ -188,7 +192,6 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_distinct_operation_cannot_send_to_reserved_session(self):
         first = await self.run_task(session_id=SID)
-        from dataclasses import replace
         second = replace(TARGET, operation_id="22222222222222222222222222222222")
         with self.assertRaisesRegex(DispatchError, "pre-send"):
             await self.engine.dispatch(second, "other prompt", execute=True, session_id=SID)
@@ -218,16 +221,60 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 db.close()
 
+    async def test_other_process_cannot_claim_reserved_session(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as root:
+            path = Path(root) / "test-journal.sqlite"
+            with sqlite3.connect(path) as db:
+                journal = Journal(db)
+                journal.claim(OP)
+                receipt = journal.advance(journal.get(OP), "created", session_id=SID)
+                journal.reserve_session(receipt)
+                child = """
+import sqlite3
+import sys
+from omnigent_ctl.dispatch import DispatchError, Journal
+
+with sqlite3.connect(sys.argv[1]) as db:
+    journal = Journal(db)
+    op = "22222222222222222222222222222222"
+    journal.claim(op)
+    receipt = journal.advance(journal.get(op), "created", session_id=sys.argv[2])
+    try:
+        journal.reserve_session(receipt)
+    except DispatchError:
+        sys.exit(0)
+    sys.exit(1)
+"""
+                proc = await asyncio.to_thread(
+                    subprocess.run, [sys.executable, "-c", child, str(path), SID],
+                    capture_output=True, timeout=5,
+                )
+                self.assertEqual(proc.returncode, 0)
+            db.close()
+
     async def test_verified_terminal_only_releases_matching_reservation(self):
-        from dataclasses import replace
         first = await self.run_task(session_id=SID)
-        evidence = {"session_id": SID, "item_id": ITEM, "response_id": "resp_fixture",
-                    "status": "completed", "completion_verified": True}
+        client = Mock()
+        client.sessions.list_items = AsyncMock(return_value=SimpleNamespace(
+            data=[{"id": ITEM, "role": "user", "type": "message", "response_id": "resp_fixture"}],
+            has_more=False,
+        ))
+        client.responses.get = AsyncMock(return_value=SimpleNamespace(
+            id="resp_fixture", conversation=SimpleNamespace(id=SID), status="in_progress",
+        ))
         with self.assertRaises(DispatchError):
-            self.journal.release_terminal(first, dict(evidence, item_id="item_other"))
+            await self.journal.release_terminal(first, client)
+        client.responses.get.return_value.status = "completed"
+        client.responses.get.return_value.conversation.id = "conv_wrong"
         with self.assertRaises(DispatchError):
-            self.journal.release_terminal(first, dict(evidence, completion_verified=False))
-        self.journal.release_terminal(first, evidence)
+            await self.journal.release_terminal(first, client)
+        client.responses.get.return_value.conversation.id = SID
+        await self.journal.release_terminal(first, client)
         second = replace(TARGET, operation_id="22222222222222222222222222222222")
         result = await self.engine.dispatch(second, "next prompt", execute=True, session_id=SID)
         self.assertEqual(result.stage, "accepted")
@@ -240,7 +287,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         client.sessions.create_from_agent_id = AsyncMock(
             return_value=SimpleNamespace(id=SID))
         client.sessions.post_event = AsyncMock(return_value={"queued": True, "item_id": ITEM})
-        adapter = SDKTransport(client, "https://example.invalid")
+        adapter = _SDKTransport(client, "https://example.invalid")
         self.assertEqual(await adapter.create(TARGET), SID)
         client.sessions.create_from_agent_id.assert_awaited_once_with(
             AGENT, host_id=HOST, host_type="external", workspace="/tmp/fixture")
@@ -248,14 +295,14 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         client.sessions.post_event.assert_awaited_once_with(SID, {
             "type": "message", "data": {
                 "role": "user", "content": [{"type": "input_text", "text": "fixture"}]}})
-    
+
     async def test_sse_disconnect_reconciles_but_never_claims_completion(self):
         async def events(_sid):
             yield SimpleNamespace(type="fixture", data={"secret": RUNNER})
             raise RuntimeError(RUNNER)
         client = Mock()
         client.sessions.stream = events
-        adapter = SDKTransport(client, "https://example.invalid")
+        adapter = _SDKTransport(client, "https://example.invalid")
         with patch.object(adapter, "snapshot", new=AsyncMock(return_value=snapshot())):
             result = await adapter.watch(SID)
         self.assertEqual(result["event_count"], 1)

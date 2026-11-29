@@ -5,9 +5,9 @@ import asyncio
 import re
 from typing import Any
 
-from .dispatch import DispatchError, safe_id
+from .dispatch import DispatchError, is_pending_id, safe_id
 
-_RESPONSE = re.compile(r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}|(?:resp|response|task|codex_turn)_[A-Za-z0-9_-]{1,96})")
+_RESPONSE = re.compile(r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}|(?:resp|response|task|turn|codex_turn)_[A-Za-z0-9_-]{1,96})")
 _TERMINAL = frozenset(("completed", "failed", "cancelled", "incomplete"))
 
 
@@ -21,13 +21,17 @@ async def reconcile(client: Any, session_id: str, item_id: str, *,
     IDs and absent response conversation metadata remain unverified.
     Only identifiers/counts/status leave this function, never content or errors.
     """
-    if not safe_id(session_id) or not safe_id(item_id):
+    pending = is_pending_id(item_id)
+    if not safe_id(session_id) or not (safe_id(item_id) or pending):
         raise DispatchError("invalid reconciliation identifiers")
     if not 1 <= limit <= 1000 or not 1 <= max_pages <= 100 or not 0 < timeout <= 120:
         raise DispatchError("invalid reconciliation bounds")
     result = {"session_id": session_id, "item_id": item_id, "response_id": None,
               "status": "unverified", "completion_verified": False,
               "pages": 0, "assistant_messages": 0, "reason": "input_not_found"}
+    if pending:
+        result["reason"] = "native_pending_input_unverified"
+        return result
     seen: set[str] = set()
     cursor = None
     response_id = None
@@ -58,11 +62,11 @@ async def reconcile(client: Any, session_id: str, item_id: str, *,
                         rid = row.get("response_id")
                         if (row.get("type") != "message" or row.get("role") != "user"
                                 or row.get("is_meta") is True
-                                or not isinstance(rid, str) or not _RESPONSE.fullmatch(rid)):
+                                or not isinstance(rid, str) or not _RESPONSE.fullmatch(rid)
+                                or "runner_token_" in rid.lower()):
                             result["reason"] = "input_correlation_unverified"
                             return result
                         response_id = rid
-                        result["response_id"] = rid
                     elif (response_id and row.get("response_id") == response_id
                           and row.get("type") == "message" and row.get("role") == "assistant"
                           and row.get("status") == "completed"
@@ -91,6 +95,7 @@ async def reconcile(client: Any, session_id: str, item_id: str, *,
             if status not in _TERMINAL and status not in ("queued", "in_progress"):
                 result["reason"] = "response_status_unverified"
                 return result
+            result["response_id"] = response_id
             result["status"] = status
             result["completion_verified"] = status in _TERMINAL
             result["reason"] = "response_verified"
