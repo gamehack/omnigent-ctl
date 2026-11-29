@@ -54,3 +54,31 @@ or an exactly-once execution guarantee.
 The current tests use only synthetic identifiers, mock transports and an
 in-memory SQLite journal. No live credentials, actual sessions, infrastructure
 addresses, or model requests are required.
+
+## Second development increment
+
+`omnigent-ctl --server https://example.invalid --auth-loader cli result --session-id conv_example --item-id item_example --limit 100 --max-pages 20`
+
+The result command explicitly reads bounded session history and response
+metadata via SDK 0.23.0. It requires permission to read conversation history
+(the server returns item bodies, but the CLI never emits them). It matches an
+exact persisted user message ID, obtains its response ID from that item, and
+checks the response ID and conversation ID before accepting terminal status.
+It does not return text, tool payloads or credentials. Native pending input IDs
+which do not equal persisted item IDs remain unverified until a reliable
+mapping is established; no time or text matching is attempted. A verified
+terminal status is not necessarily successful: inspect status separately.
+
+The isolated `write_transport` module uses a static bearer and the pinned SDK,
+rejects a non-origin-only server URL, and consumes one exact POST permit
+(destination and JSON body) before transmission. It rejects other write
+methods, cross-origin requests and write redirects. This is not a public
+CLI command or a substitute for cost/authorization and server-side binding
+verification. The existing CLI GET-only hook remains unchanged. Deployment
+must use one transport per operation, and verify actual SDK wire behavior
+and effective routing, including native harness behavior.
+
+No production write command is enabled. Live response availability, native
+pending-item mapping, correlated SSE terminal evidence, full result text
+delivery under explicit authorization, cross-node coordination, and atomic
+turn reservations still require verification or implementation.
