@@ -430,7 +430,7 @@ def _build_parser() -> Parser:
     session.add_argument("session_id", type=_opaque_id)
     session.set_defaults(handler=cmd_session_get)
 
-    result = commands.add_parser("result", help="Reconcile an exact input item using persisted history")
+    result = commands.add_parser("result", help="Query persisted operation or Session output")
     result.add_argument("--allow-history", action="store_true",
                         help="allow fetching persisted history including item bodies")
     result.add_argument("--operation-id", type=_opaque_id)
@@ -503,9 +503,9 @@ async def _amain(args: argparse.Namespace) -> dict[str, Any]:
             raise CtlError("result requires explicit history access (--allow-history)")
         if not (
             (args.operation_id and not (args.session_id or args.item_id))
-            or (not args.operation_id and args.session_id and args.item_id)
+            or (not args.operation_id and args.session_id)
         ):
-            raise CtlError("use --operation-id or both --session-id and --item-id")
+            raise CtlError("use --operation-id or --session-id (optionally with --item-id)")
 
     args.server = _server_url(args.server if args.server is not None else os.getenv("OMNIGENT_CTL_SERVER"))
     if args.command == "dispatch" and args.action == "status" and not args.remote:
