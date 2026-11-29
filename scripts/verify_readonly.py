@@ -35,7 +35,7 @@ def verify(launcher):
             raise VerificationError("unexpected boolean metadata")
         return value
 
-    for command in ("hosts", "agents", "sessions", "session", "plan"):
+    for command in ("hosts", "agents", "sessions", "session", "plan", "dispatch", "result", "cancel", "journal"):
         cli(command, "--help")
     print("read-only help: ok")
 
@@ -67,11 +67,9 @@ def verify(launcher):
     if pair:
         plan = read("plan", "--host-id", pair[0], "--agent-id", pair[1],
                     "--workspace", "/workspace/verification")["plan"]
-        if any(flag(plan, key) is not False for key in (
-            "model_cost_confirmed", "event_protocol_verified", "will_create_session"
-        )):
-            raise VerificationError("unexpected plan authorization state")
-        print("plan: ok (read-only, cost and event protocol unverified)")
+        if flag(plan, "will_create_session") is not False:
+            raise VerificationError("unexpected plan state")
+        print("plan: ok (read-only)")
     else:
         print("plan: no compatible catalog pair available")
 

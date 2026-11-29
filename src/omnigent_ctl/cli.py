@@ -1,4 +1,4 @@
-"""Read-only Omnigent control commands."""
+"""Omnigent control CLI."""
 
 from __future__ import annotations
 
@@ -9,12 +9,14 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
-from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
 from . import __version__
+from .dispatch import DispatchError, Engine, SessionTransport, Target, bound_harness, safe_id, target_harness
+from .journal import backup, open_journal, restore, state_path
 
 SDK_VERSION = "0.23.0"
 _ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})", re.I)
@@ -73,7 +75,7 @@ async def _only_get(request: Any) -> None:
         raise CtlError("non-GET request blocked")
 
 
-def _open_client(server: str, loader: str, timeout: float) -> Any:
+def _load_auth(server: str, loader: str) -> str:
     if loader == "cli":
         # Internal CLI API. Its SDK factory also performs replica routing
         # and can replay a request, so use the plain SDK with this token.
@@ -87,8 +89,13 @@ def _open_client(server: str, loader: str, timeout: float) -> Any:
     ):
         raise CtlError("authentication unavailable for the selected server")
 
+    return token
+
+
+def _open_client(server: str, loader: str, timeout: float) -> Any:
     from omnigent_client import OmnigentClient
 
+    token = _load_auth(server, loader)
     return OmnigentClient(
         base_url=server,
         headers={"Authorization": f"Bearer {token}"},
@@ -180,9 +187,6 @@ async def _session_json(client: Any, url: str, params: dict[str, Any]) -> dict[s
 
 def _runner_ready(session: dict[str, Any]) -> bool | None:
     online = session.get("runner_online")
-    runner = session.get("runner_id")
-    if not isinstance(runner, str) or not runner.strip():
-        return False if online is False else None
     return online if type(online) is bool else None
 
 
@@ -257,56 +261,116 @@ async def cmd_session_get(client: Any, args: argparse.Namespace) -> dict[str, An
     return _session_metadata(await _session_snapshot(client, args.server, args.session_id))
 
 
+def _prompt(path):
+    def read(stream):
+        data = stream.read(65537)
+        if len(data) > 65536:
+            raise CtlError("prompt must be at most 65536 UTF-8 bytes")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise CtlError("prompt must be UTF-8") from None
+
+    if path is None:
+        if sys.stdin.isatty():
+            raise CtlError("provide prompt on stdin or in a private prompt file")
+        prompt = read(sys.stdin.buffer)
+    else:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                st = os.fstat(stream.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+                    raise CtlError("prompt file must be private and owned by the current user")
+                prompt = read(stream)
+        except OSError:
+            raise CtlError("prompt file unavailable") from None
+    if not prompt.strip():
+        raise CtlError("prompt is required")
+    return prompt
+
+
+def _receipt(journal, operation_id):
+    receipt = journal.get(operation_id)
+    if receipt is None:
+        raise CtlError("operation not found for this server")
+    return receipt
+
+
+async def cmd_result(client: Any, args: argparse.Namespace) -> dict[str, Any]:
+    from .reconcile import reconcile
+
+    if args.operation_id:
+        with open_journal(state_path(), args.server) as journal:
+            receipt = _receipt(journal, args.operation_id)
+            item_id = receipt.item_id or receipt.pending_id
+            if not receipt.session_id or not item_id:
+                return {**receipt.public(recovery=True), "completion_verified": False,
+                        "reason": "persisted_input_unverified", "text": None}
+            result = await reconcile(client, receipt.session_id, item_id,
+                                     limit=args.limit, max_pages=args.max_pages, timeout=args.timeout)
+            journal.finish(receipt, result)
+            return {"operation_id": receipt.operation_id, **result}
+    return await reconcile(client, args.session_id, args.item_id,
+                           limit=args.limit, max_pages=args.max_pages, timeout=args.timeout)
+
+
 async def cmd_plan(client: Any, args: argparse.Namespace) -> dict[str, Any]:
-    hosts = [host for host in await client.list_hosts() if host.get("host_id") == args.host_id]
-    if len(hosts) != 1:
-        raise CtlError("requested host could not be uniquely identified")
-    host = hosts[0]
-    if host.get("status") != "online":
-        raise CtlError("requested host is offline or its status is unknown")
+    target = Target("inspection", args.host_id, args.agent_id, args.workspace)
+    target.validate()
+    state = existing = None
+    if args.session_id:
+        state = await SessionTransport(client, args.server).snapshot(args.session_id)
+        existing = bound_harness(target, args.session_id, state)
+    harness = await target_harness(client, target.host_id, target.agent_id, existing=existing)
+    plan = {"host_id": target.host_id, "agent_id": target.agent_id, "harness": harness,
+            "host_status": "online", "harness_configured": True,
+            "existing_binding_matches": None, "runner_ready": None,
+            "dry_run": True, "will_create_session": False}
+    if state is not None:
+        plan.update(existing_binding_matches=True, runner_ready=state.get("runner_ready"),
+                    session_status=state["status"])
+    return {"plan": plan}
 
-    agents = [
-        agent for agent in await client.sessions.list_registered_agents()
-        if agent.id == args.agent_id
-    ]
-    if len(agents) != 1:
-        raise CtlError("requested agent could not be uniquely identified")
-    harness = agents[0].harness
-    if not isinstance(harness, str) or not harness or (
-        args.harness is not None and args.harness != harness
-    ):
-        raise CtlError("requested harness does not match the agent")
-    configured = host.get("configured_harnesses")
-    if not isinstance(configured, dict) or configured.get(harness) is not True:
-        raise CtlError("agent harness is unavailable on the requested host")
 
-    binding_matches = runner_ready = None
-    if args.session_id is not None:
-        session = await _session_snapshot(client, args.server, args.session_id)
-        if (
-            session.get("host_id") != args.host_id
-            or session.get("agent_id") != args.agent_id
-            or session.get("harness") != harness
-        ):
-            raise CtlError("existing session binding does not match the requested target")
-        binding_matches = True
-        runner_ready = _runner_ready(session)
-        if session.get("host_online") is not True or runner_ready is not True:
-            raise CtlError("existing session runner is offline or unverified")
+async def cmd_dispatch(client, args, gate=None):
+    if args.action in ("run", "resume"):
+        target = Target(args.operation_id, args.host_id, args.agent_id, getattr(args, "workspace", None))
+        with open_journal(state_path(), args.server) as journal:
+            result = await Engine(SessionTransport(client, args.server, gate), journal, args.timeout).dispatch(
+                target, args.prompt, execute=args.execute, session_id=getattr(args, "session_id", None),
+            )
+            return result.public()
+    if args.action == "watch":
+        if args.operation_id:
+            with open_journal(state_path(), args.server) as journal:
+                session_id = _receipt(journal, args.operation_id).session_id
+            if not session_id:
+                raise CtlError("recorded Session unavailable")
+        else:
+            session_id = args.session_id
+        return await SessionTransport(client, args.server).watch(session_id, args.timeout)
 
-    return {
-        "plan": {
-            "host_status": "online",
-            "harness_configured": True,
-            "existing_binding_matches": binding_matches,
-            "runner_ready": runner_ready,
-            "model_requested": args.model is not None,
-            "model_cost_confirmed": False,
-            "event_protocol_verified": False,
-            "dry_run": True,
-            "will_create_session": False,
-        },
-    }
+    with open_journal(state_path(), args.server) as journal:
+        receipt = _receipt(journal, args.operation_id)
+    result = receipt.public(recovery=True)
+    if receipt.session_id:
+        from omnigent.harness_aliases import canonicalize_harness
+
+        try:
+            async with asyncio.timeout(args.timeout):
+                state = await SessionTransport(client, args.server).snapshot(receipt.session_id)
+        except Exception:
+            result["remote"] = {"status": "unavailable", "runner_ready": None, "binding_matches": None}
+            return result
+        result["remote"] = {
+            "status": state["status"], "runner_ready": state["runner_ready"],
+            "binding_matches": (
+                (state["host_id"], state["agent_id"], canonicalize_harness(state["harness"]))
+                == (receipt.host_id, receipt.agent_id, receipt.harness)
+            ),
+        }
+    return result
 
 
 def _page_limit(value: str) -> int:
@@ -324,7 +388,7 @@ def _request_timeout(value: str) -> float:
 
 
 def _opaque_id(value: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) or value.lower().startswith("runner_token_"):
+    if not safe_id(value):
         raise argparse.ArgumentTypeError("invalid resource identifier")
     return value
 
@@ -332,7 +396,7 @@ def _opaque_id(value: str) -> str:
 def _build_parser() -> Parser:
     parser = Parser(
         prog="omnigent-ctl",
-        description="Read-only controls for Omnigent 0.23.0.",
+        description="Directed controls for Omnigent 0.23.0.",
         allow_abbrev=False,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -366,41 +430,106 @@ def _build_parser() -> Parser:
     session.add_argument("session_id", type=_opaque_id)
     session.set_defaults(handler=cmd_session_get)
 
+    result = commands.add_parser("result", help="Reconcile an exact input item using persisted history")
+    result.add_argument("--allow-history", action="store_true",
+                        help="allow fetching persisted history including item bodies")
+    result.add_argument("--operation-id", type=_opaque_id)
+    result.add_argument("--session-id", type=_opaque_id)
+    result.add_argument("--item-id", type=_opaque_id)
+    result.add_argument("--limit", type=_page_limit, default=100)
+    result.add_argument("--max-pages", type=int, choices=range(1, 101), default=20, metavar="1-100")
+    result.set_defaults(handler=cmd_result)
+
     plan = commands.add_parser("plan", help="Inspect a target using read-only requests")
-    plan.add_argument("--session-id", type=_opaque_id, help="check the binding of an existing session")
+    plan.add_argument("--session-id", type=_opaque_id)
+    plan.add_argument("--host-id", type=_opaque_id, required=True)
+    plan.add_argument("--agent-id", type=_opaque_id, required=True)
+    plan.add_argument("--workspace")
     plan.set_defaults(handler=cmd_plan)
 
-    run = commands.add_parser("run", aliases=["dispatch"], help="Experimental remote write (disabled)")
-    run.add_argument("--execute", action="store_true", help="declare write intent")
-    for command in (plan, run):
-        command.add_argument("--host-id", type=_opaque_id, required=True)
-        command.add_argument("--agent-id", type=_opaque_id, required=True)
-        command.add_argument("--workspace", required=True)
-        command.add_argument("--harness")
-        command.add_argument("--model")
+    dispatch = commands.add_parser("dispatch", help="Create, continue, or observe a Session")
+    actions = dispatch.add_subparsers(dest="action", required=True)
+    run = actions.add_parser("run", help="Create a Session and send one input")
+    run.add_argument("--workspace", required=True)
+    resume = actions.add_parser("resume", help="Send one input to an existing, exactly bound Session")
+    resume.add_argument("--session-id", type=_opaque_id, required=True)
+    for action in (run, resume):
+        action.add_argument("--execute", action="store_true")
+        action.add_argument("--operation-id", type=_opaque_id, required=True)
+        action.add_argument("--host-id", type=_opaque_id, required=True)
+        action.add_argument("--agent-id", type=_opaque_id, required=True)
+        action.add_argument("--prompt-file", help="private UTF-8 file (default: read stdin)")
+    status = actions.add_parser("status", help="Read the persistent operation receipt")
+    status.add_argument("--operation-id", type=_opaque_id, required=True)
+    status.add_argument("--remote", action="store_true", help="verify recorded Session metadata")
+    watch = actions.add_parser("watch", help="Observe SSE and refresh metadata")
+    watch_target = watch.add_mutually_exclusive_group(required=True)
+    watch_target.add_argument("--operation-id", type=_opaque_id)
+    watch_target.add_argument("--session-id", type=_opaque_id)
+    cancel = commands.add_parser("cancel", help="Report exact cancellation capability")
+    cancel.add_argument("--operation-id", type=_opaque_id, required=True)
+
+    journal = commands.add_parser("journal", help="Inspect and back up persistent state")
+    jobs = journal.add_subparsers(dest="action", required=True)
+    jobs.add_parser("init", help="Initialize and verify the WAL journal")
+    jobs.add_parser("backup").add_argument("--name", required=True)
+    recovery = jobs.add_parser("restore")
+    recovery.add_argument("--name", required=True)
+    recovery.add_argument("--execute", action="store_true")
     return parser
 
 
 async def _amain(args: argparse.Namespace) -> dict[str, Any]:
-    if args.command in ("run", "dispatch"):
+    if args.command == "cancel":
+        return {"operation_id": args.operation_id, "status": "unsupported",
+                "reason": "exact_response_cancel_not_exposed_in_server_0_23_0"}
+    if args.command == "journal":
+        if args.action == "restore" and not args.execute:
+            raise CtlError("journal restore requires --execute")
+        root = state_path()
+        if args.action == "init":
+            with open_journal(root, "https://example.invalid"):
+                return {"journal_mode": "wal", "schema": 1}
+        if args.action == "backup":
+            return backup(root, args.name)
+        return restore(root, args.name)
+    write = args.command == "dispatch" and args.action in ("run", "resume")
+    if write:
         if not args.execute:
-            raise CtlError("experimental remote write requires --execute")
-        raise CtlError("experimental remote write disabled (cost, binding and event protocol unverified)")
+            raise CtlError("dispatch writes require --execute")
+        args.prompt = _prompt(args.prompt_file)
+    if args.command == "result":
+        if not args.allow_history:
+            raise CtlError("result requires explicit history access (--allow-history)")
+        if not (
+            (args.operation_id and not (args.session_id or args.item_id))
+            or (not args.operation_id and args.session_id and args.item_id)
+        ):
+            raise CtlError("use --operation-id or both --session-id and --item-id")
 
     args.server = _server_url(args.server if args.server is not None else os.getenv("OMNIGENT_CTL_SERVER"))
-    if args.command == "plan" and not PurePosixPath(args.workspace).is_absolute():
-        raise CtlError("workspace must be an absolute POSIX path")
+    if args.command == "dispatch" and args.action == "status" and not args.remote:
+        with open_journal(state_path(), args.server) as journal:
+            return _receipt(journal, args.operation_id).public(recovery=True)
 
     _installed_versions()
-    client = _open_client(args.server, args.auth_loader, args.timeout)
+    gate = None
+    if write:
+        from .write_transport import open_client
+
+        client, gate = open_client(args.server, _load_auth(args.server, args.auth_loader), args.timeout)
+    else:
+        client = _open_client(args.server, args.auth_loader, args.timeout)
     try:
         async with asyncio.timeout(args.timeout):
             info = await client.info()
-            if info.get("server_version") != SDK_VERSION:
-                raise CtlError("Omnigent server version mismatch")
+        if info.get("server_version") != SDK_VERSION:
+            raise CtlError("Omnigent server version mismatch")
+        if args.command == "dispatch":
+            return await cmd_dispatch(client, args, gate)
+        async with asyncio.timeout(args.timeout):
             return await args.handler(client, args)
     finally:
-        # A close failure should not replace an authentication or timeout error.
         try:
             await client.close()
         except Exception:
@@ -414,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print(json.dumps(asyncio.run(_amain(args))))
         return 0
-    except CtlError as exc:
+    except (CtlError, DispatchError) as exc:
         message = str(exc)
     except TimeoutError:
         message = "request timed out"

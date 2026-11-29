@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 spec = importlib.util.spec_from_file_location(
-    "deploy_readonly", Path(__file__).parents[1] / "scripts/deploy_readonly.py"
+    "deploy", Path(__file__).parents[1] / "scripts/deploy.py"
 )
 deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)

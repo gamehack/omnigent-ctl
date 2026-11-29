@@ -1,29 +1,33 @@
-# Deploy a read-only release
+# Deploy omnigent-ctl
 
-Run as the user who owns the launcher and the existing Omnigent CLI login. Install Git, Python 3.12, and uv. From a clean GitHub checkout at the full passing `main` SHA, use the tracked deployment tool:
+Run Git, Python 3.12, and uv as the user that runs Kilo Bridge and owns the Omnigent CLI login. Use a clean GitHub checkout of the passing `main` commit.
 
 ```sh
 git fetch origin main
 git switch --detach origin/main
 git rev-parse HEAD
-python3.12 scripts/deploy_readonly.py deploy "$(git rev-parse HEAD)"
-python3.12 scripts/deploy_readonly.py status
+python3.12 scripts/deploy.py deploy "$(git rev-parse HEAD)"
+python3.12 scripts/deploy.py status
 ```
 
-The tool verifies the current GitHub `main` SHA and its successful push CI, fetches that exact SHA into a new release directory, and installs the CLI and its locked dependencies in a release-specific virtual environment. It keeps the upstream Omnigent tools and their virtual environment separate.
+The script verifies the fixed GitHub commit and successful push CI, checks out that exact SHA into a new release directory, installs the locked independent venv, and verifies the separate persistent WAL journal. Stable CLI and Skill links share a single release pointer. A previous release or byte-identical legacy backup stays available for rollback. The official Omnigent CLI and SDK run in their original environment.
 
-Set the private operator environment variable `OMNIGENT_CTL_SERVER` to an explicit HTTPS URL if the installed Skill should contain the local server reference. The repository Skill uses `https://example.invalid`. Provision the upstream CLI login separately. Keep instance URLs and authentication files out of Git.
+Set `OMNIGENT_CTL_SERVER` to the user's private HTTPS instance for Skill rendering and verification. The published template uses `https://example.invalid`. Keep the instance's configuration and credentials out of Git. The existing Kilo service user can discover the Skill in its user Skill directory and invoke the user launcher.
 
-The first switch preserves the existing launcher and Skill with their permissions in a private backup directory. Stable launcher and Skill links both resolve through the same `current` pointer. A single atomic pointer replacement activates the new pair. The previous pair stays available for rollback.
+```sh
+omnigent-ctl --version
+python3.12 scripts/verify_readonly.py
+omnigent-ctl journal backup --name deployment.sqlite3
+```
 
-Run `omnigent-ctl --version` and `python3.12 scripts/verify_readonly.py` with the operator server variable set. The verifier uses the normal launcher and reports a restricted summary of the read-only checks. Its sample plan uses a compatible catalog pair only for inspection. This release provides host, catalog, session metadata and plan checks. Execution stays disabled and the release has no journal. Result verification based on persisted items requires permission to read history bodies and is outside this read-only release.
+For a live smoke test, select a registered compatible Host and Agent and a confirmed isolated workspace. Run the [dispatch sequence](../README.md#dispatch-through-kilo-bridge) once, using a new operation ID and the agreed smoke prompt. Verify the result on the same operation. If exact terminal status is unavailable, retain the receipt and reservation and report the observed state.
 
 ## Rollback
 
 ```sh
-python3.12 scripts/deploy_readonly.py rollback
-python3.12 scripts/deploy_readonly.py status
+python3.12 scripts/deploy.py rollback
+python3.12 scripts/deploy.py status
 omnigent-ctl --version
 ```
 
-Rollback switches the pointer to the preserved pair. Keep that pair and its underlying release directory while rollback is required.
+Rollback switches both entry points to the previous release. The journal remains in persistent user state. Preserve it and the previous release while rollback is available.
